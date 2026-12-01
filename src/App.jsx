@@ -173,11 +173,63 @@ function Dashboard({ profile, onLogout }) {
             <div className="table-tools"><div className="search-box"><Search size={16}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Нэр, үйлчилгээ хайх..."/></div><span className="muted small-text">{pending.length} хүсэлт</span></div>
             {filteredPending.length ? <div className="table-wrap"><table><thead><tr><th>ҮЙЛЧЛҮҮЛЭГЧ</th><th>ҮЙЛЧИЛГЭЭ</th><th>СЭТГЭЛ ЗҮЙЧ</th><th>ОГНОО</th><th>ҮЙЛДЭЛ</th></tr></thead><tbody>{filteredPending.map(b=><tr key={b.id}><td><strong>{b.clients?.full_name || "—"}</strong><span className="cell-sub">Шинэ хүсэлт</span></td><td>{b.services?.name || "—"}</td><td>{b.psychologists?.display_name || "Автоматаар хуваарилсан"}</td><td>{new Date(b.start_at).toLocaleString("mn-MN",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</td><td><div className="row-actions"><button className="approve-btn" onClick={()=>updateBooking(b.id,"confirmed")}><Check size={14}/> Батлах</button><button className="reject-btn" onClick={()=>updateBooking(b.id,"cancelled")} aria-label="Цуцлах"><X size={15}/></button></div></td></tr>)}</tbody></table></div> : <div className="empty-state"><div><Check size={22}/></div><strong>{loading?"Мэдээлэл ачаалж байна...":"Одоогоор шинэ хүсэлт алга"}</strong><span>Шинэ захиалга ирэхэд энд харагдана.</span></div>}
           </section>
-        </> : <section className="content-card section-placeholder"><div className="placeholder-icon">{(() => {const Icon=navigation.find(n=>n.id===page)?.icon || Activity;return <Icon size={26}/>})()}</div><h3>{current[0]}</h3><p>{current[1]}</p><span className="coming-soon">Дараагийн хөгжүүлэлтийн хэсэг</span></section>}
+        </> : <WorkspacePage page={page} title={current[0]} subtitle={current[1]} /> }
         <footer className="app-footer"><span>© 2026 Namuun Management System</span><span>Нууцлалтай ажлын орчин <ShieldCheck size={13}/></span></footer>
       </div>
     </main>
   </div>;
+}
+
+
+function WorkspacePage({ page, title, subtitle }) {
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    let alive = true;
+    async function load() {
+      setLoading(true); setError("");
+      if (!supabase) { setRows([]); setLoading(false); return; }
+      const requests = {
+        calendar: () => supabase.from("bookings").select("id,start_at,end_at,status,clients(full_name,phone),services(name),psychologists(display_name)").order("start_at",{ascending:true}).limit(100),
+        bookings: () => supabase.from("bookings").select("id,start_at,end_at,status,source,clients(full_name,phone),services(name),psychologists(display_name)").order("created_at",{ascending:false}).limit(100),
+        clients: () => supabase.from("clients").select("id,full_name,phone,email,created_at").order("created_at",{ascending:false}).limit(100),
+        psychologists: () => supabase.from("psychologists").select("id,display_name,specialties,is_available,created_at").order("display_name").limit(100),
+        statistics: () => supabase.from("bookings").select("id,status,start_at").limit(1000),
+        notifications: () => supabase.from("notification_jobs").select("id,recipient,type,status,scheduled_at,sent_at").order("created_at",{ascending:false}).limit(100),
+        settings: () => supabase.from("services").select("id,name,description,duration_minutes,price,is_active").order("name")
+      };
+      const {data,error:err} = await (requests[page] || requests.bookings)();
+      if (!alive) return;
+      if (err) setError("Мэдээлэл татахад алдаа гарлаа. Supabase хүснэгт болон эрхийн тохиргоог шалгана уу.");
+      setRows(data || []); setLoading(false);
+    }
+    load(); return () => { alive = false; };
+  }, [page]);
+  const filtered = rows.filter(r => JSON.stringify(r).toLowerCase().includes(query.toLowerCase()));
+  const cols = {
+    calendar: [["start_at","Огноо"],["clients.full_name","Үйлчлүүлэгч"],["services.name","Үйлчилгээ"],["psychologists.display_name","Сэтгэл зүйч"],["status","Төлөв"]],
+    bookings: [["start_at","Цаг"],["clients.full_name","Үйлчлүүлэгч"],["clients.phone","Утас"],["services.name","Үйлчилгээ"],["psychologists.display_name","Сэтгэл зүйч"],["status","Төлөв"]],
+    clients: [["full_name","Нэр"],["phone","Утас"],["email","Имэйл"],["created_at","Бүртгүүлсэн"]],
+    psychologists: [["display_name","Нэр"],["specialties","Чиглэл"],["is_available","Идэвхтэй"]],
+    notifications: [["recipient","Хүлээн авагч"],["type","Төрөл"],["status","Төлөв"],["scheduled_at","Төлөвлөсөн цаг"]],
+    settings: [["name","Үйлчилгээ"],["duration_minutes","Үргэлжлэх хугацаа"],["price","Үнэ (₮)"],["is_active","Идэвхтэй"]]
+  };
+  const value = (obj,path) => path.split(".").reduce((v,k)=>v?.[k],obj);
+  const label = v => v === true ? "Идэвхтэй" : v === false ? "Идэвхгүй" : Array.isArray(v) ? v.join(", ") : v == null ? "—" : typeof v === "string" && (v.includes("T") || v.endsWith("Z")) ? new Date(v).toLocaleString("mn-MN",{year:"numeric",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}) : String(v);
+  const statusText = s => ({pending:"Хүлээгдэж буй",confirmed:"Баталгаажсан",completed:"Дууссан",cancelled:"Цуцалсан",expired:"Хугацаа дууссан",queued:"Дараалалд",sent:"Илгээгдсэн",failed:"Алдаатай",processing:"Боловсруулж байна"}[s] || s);
+  return <section className="content-card workspace-card">
+    <div className="card-heading"><div><h3>{title}</h3><p>{subtitle}</p></div><span className="muted small-text">{rows.length} бүртгэл</span></div>
+    {page === "statistics" ? <div className="workspace-stats">
+      {["pending","confirmed","completed","cancelled"].map(s=><div className="mini-stat" key={s}><span>{statusText(s)}</span><strong>{rows.filter(r=>r.status===s).length}</strong></div>)}
+      <div className="mini-stat"><span>Нийт захиалга</span><strong>{rows.length}</strong></div>
+      <p className="muted small-text">Үзүүлэлтүүд Supabase дахь захиалгын бүртгэлээс тооцогдоно.</p>
+    </div> : <>
+      <div className="table-tools"><div className="search-box"><Search size={16}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Бүртгэлээс хайх..."/></div><span className="muted small-text">{filtered.length} үр дүн</span></div>
+      {loading ? <div className="empty-state"><strong>Мэдээлэл ачаалж байна...</strong></div> : error ? <div className="error-box">{error}</div> : filtered.length ? <div className="table-wrap"><table><thead><tr>{(cols[page]||[]).map(c=><th key={c[0]}>{c[1]}</th>)}</tr></thead><tbody>{filtered.map(r=><tr key={r.id}>{(cols[page]||[]).map(c=><td key={c[0]}>{c[0]==="status" ? statusText(value(r,c[0])) : label(value(r,c[0]))}</td>)}</tr>)}</tbody></table></div> : <div className="empty-state"><div><ClipboardList size={22}/></div><strong>Одоогоор бүртгэл алга</strong><span>Шинэ мэдээлэл нэмэгдэхэд энд харагдана.</span></div>}
+    </>}
+  </section>;
 }
 
 function Stat({icon:Icon,label,value,note}) {
