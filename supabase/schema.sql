@@ -232,3 +232,15 @@ for select to authenticated using (public.is_admin());
 
 -- Public website writes must go through a server-side Edge Function.
 -- Do not add anon INSERT policies to clients or bookings.
+
+
+-- Bootstrap the initial Namuun administrator after creating the Supabase Auth user.
+-- Auth email is internal only; the login screen accepts the username "Namuun".
+insert into public.profiles (id, full_name, role, is_active)
+select id, 'Namuun', 'super_admin', true
+from auth.users
+where lower(email) = lower('namuun-admin@namuun.local')
+on conflict (id) do update
+set full_name = excluded.full_name,
+    role = 'super_admin',
+    is_active = true;
