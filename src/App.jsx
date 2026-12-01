@@ -42,12 +42,53 @@ const titles = {
   settings: ["Тохиргоо", "Системийн үндсэн тохиргоо"],
 };
 
-function Login({ onLogin }) {
+function Login({ onLogin, recoveryMode, onRecoveryComplete }) {
   const [username, setUsername] = useState("Namuun");
   const [password, setPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  async function requestPasswordReset() {
+    setError("");
+    setNotice("");
+    if (!supabase) { setError("Supabase тохиргоо олдсонгүй."); return; }
+    if (!loginEmail || loginEmail.endsWith(".local")) {
+      setError("Админы бодит имэйлийг GitHub Secrets дахь VITE_ADMIN_LOGIN_EMAIL утгад тохируулна уу.");
+      return;
+    }
+    setBusy(true);
+    const redirectTo = `${window.location.origin}${import.meta.env.BASE_URL}`;
+    const { error: resetError } = await supabase.auth.resetPasswordForEmail(loginEmail, { redirectTo });
+    if (resetError) setError(resetError.message);
+    else setNotice("Нууц үг шинэчлэх холбоосыг админы имэйл рүү илгээлээ. Имэйл доторх хамгийн сүүлийн холбоосыг нээнэ үү.");
+    setBusy(false);
+  }
+
+  async function updatePassword(e) {
+    e.preventDefault();
+    setError("");
+    setNotice("");
+    if (newPassword.length < 8) { setError("Нууц үг дор хаяж 8 тэмдэгт байх шаардлагатай."); return; }
+    if (newPassword !== confirmPassword) { setError("Оруулсан хоёр нууц үг таарахгүй байна."); return; }
+    setBusy(true);
+    const { error: updateError } = await supabase.auth.updateUser({ password: newPassword });
+    if (updateError) {
+      setError(updateError.message);
+      setBusy(false);
+      return;
+    }
+    await supabase.auth.signOut();
+    onRecoveryComplete?.();
+    setNotice("Нууц үг амжилттай шинэчлэгдлээ. Одоо шинэ нууц үгээрээ нэвтэрнэ үү.");
+    setPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    setBusy(false);
+  }
 
   async function submit(e) {
     e.preventDefault();
@@ -100,12 +141,25 @@ function Login({ onLogin }) {
         <span className="eyebrow">ADMIN PORTAL</span>
         <h2>Тавтай морилно уу</h2>
         <p className="muted">Үргэлжлүүлэхийн тулд бүртгэлээрээ нэвтэрнэ үү.</p>
-        <label>Нэвтрэх нэр</label>
-        <div className="input-wrap"><UserRound size={17}/><input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" placeholder="Нэвтрэх нэр"/></div>
-        <label>Нууц үг</label>
-        <div className="input-wrap"><ShieldCheck size={17}/><input type={showPassword ? "text" : "password"} value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" placeholder="Нууц үгээ оруулна уу"/><button className="show-pass" type="button" onClick={()=>setShowPassword(v=>!v)}>{showPassword ? "Нуух" : "Харах"}</button></div>
-        {error && <div className="error-box" role="alert">{error}</div>}
-        <button className="primary-btn login-btn" disabled={busy || !password}>{busy ? "Шалгаж байна..." : "Нэвтрэх"} <ArrowUpRight size={17}/></button>
+        {recoveryMode ? <>
+          <p className="muted">Шинэ нууц үгээ хоёр удаа оруулна уу.</p>
+          <label>Шинэ нууц үг</label>
+          <div className="input-wrap"><ShieldCheck size={17}/><input type="password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} autoComplete="new-password" placeholder="Дор хаяж 8 тэмдэгт"/></div>
+          <label>Шинэ нууц үг давтах</label>
+          <div className="input-wrap"><ShieldCheck size={17}/><input type="password" value={confirmPassword} onChange={e=>setConfirmPassword(e.target.value)} autoComplete="new-password" placeholder="Нууц үгээ дахин оруулна уу"/></div>
+          {error && <div className="error-box" role="alert">{error}</div>}
+          {notice && <div className="secure-note" role="status">{notice}</div>}
+          <button className="primary-btn login-btn" type="button" disabled={busy || !newPassword || !confirmPassword} onClick={updatePassword}>{busy ? "Хадгалж байна..." : "Шинэ нууц үг хадгалах"} <ArrowUpRight size={17}/></button>
+        </> : <>
+          <label>Нэвтрэх нэр</label>
+          <div className="input-wrap"><UserRound size={17}/><input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" placeholder="Нэвтрэх нэр"/></div>
+          <label>Нууц үг</label>
+          <div className="input-wrap"><ShieldCheck size={17}/><input type={showPassword ? "text" : "password"} value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" placeholder="Нууц үгээ оруулна уу"/><button className="show-pass" type="button" onClick={()=>setShowPassword(v=>!v)}>{showPassword ? "Нуух" : "Харах"}</button></div>
+          {error && <div className="error-box" role="alert">{error}</div>}
+          {notice && <div className="secure-note" role="status">{notice}</div>}
+          <button className="primary-btn login-btn" disabled={busy || !password}>{busy ? "Шалгаж байна..." : "Нэвтрэх"} <ArrowUpRight size={17}/></button>
+          <button type="button" className="show-pass" style={{marginTop:14, width:"100%"}} disabled={busy} onClick={requestPasswordReset}>Нууц үгээ мартсан уу? Сэргээх холбоос авах</button>
+        </>}
         <div className="secure-note"><ShieldCheck size={15}/> Зөвхөн эрх бүхий ажилтнууд нэвтрэх боломжтой</div>
       </form>
       <span className="login-footer">Namuun Management System · Secure workspace</span>
@@ -246,6 +300,7 @@ function Stat({icon:Icon,label,value,note}) {
 export default function App() {
   const [session, setSession] = useState(null);
   const [checking, setChecking] = useState(true);
+  const [recoveryMode, setRecoveryMode] = useState(false);
   useEffect(() => {
     if (!supabase) { setChecking(false); return; }
     let active = true;
@@ -275,8 +330,14 @@ export default function App() {
     }
     restoreSession();
     try {
-      const result = supabase.auth.onAuthStateChange((_event, next) => {
-        if (active && !next) setSession(null);
+      const result = supabase.auth.onAuthStateChange((event, next) => {
+        if (!active) return;
+        if (event === "PASSWORD_RECOVERY") {
+          setRecoveryMode(true);
+          setSession(null);
+        } else if (!next) {
+          setSession(null);
+        }
       });
       subscription = result.data?.subscription;
     } catch (error) {
@@ -290,5 +351,7 @@ export default function App() {
   async function logout(){if(supabase) await supabase.auth.signOut();setSession(null);}
   if (checking) return <div className="loading-screen"><div className="brand-mark"><Flower2/></div><span>Аюулгүй нэвтрэлтийг шалгаж байна...</span></div>;
   if (supabaseInitError) return <main className="login-shell"><section className="login-panel"><div className="login-card"><div className="login-icon"><ShieldCheck size={24}/></div><span className="eyebrow">ADMIN PORTAL</span><h2>Системийн тохиргоо шаардлагатай</h2><p className="muted">Supabase тохиргоог шалгана уу. Админ портал ачаалж чадсангүй.</p><div className="error-box">{supabaseInitError}</div></div></section></main>;
-  return session ? <Dashboard profile={session.profile} onLogout={logout}/> : <Login onLogin={setSession}/>;
+  return session && !recoveryMode
+    ? <Dashboard profile={session.profile} onLogout={logout}/>
+    : <Login onLogin={setSession} recoveryMode={recoveryMode} onRecoveryComplete={() => setRecoveryMode(false)}/>;
 }
