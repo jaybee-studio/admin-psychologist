@@ -9,9 +9,16 @@ import {
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const loginEmail = import.meta.env.VITE_ADMIN_LOGIN_EMAIL || "namuun-admin@namuun.local";
-const supabase = supabaseUrl && supabaseAnonKey
-  ? createClient(supabaseUrl, supabaseAnonKey)
-  : null;
+let supabase = null;
+let supabaseInitError = "";
+try {
+  if (supabaseUrl && supabaseAnonKey) {
+    supabase = createClient(supabaseUrl, supabaseAnonKey);
+  }
+} catch (error) {
+  supabaseInitError = error?.message || "Supabase тохиргоо буруу байна.";
+  console.error("Namuun Admin Supabase initialization failed:", error);
+}
 
 const navigation = [
   { id: "dashboard", label: "Ерөнхий тойм", icon: LayoutDashboard },
@@ -241,18 +248,47 @@ export default function App() {
   const [checking, setChecking] = useState(true);
   useEffect(() => {
     if (!supabase) { setChecking(false); return; }
-    supabase.auth.getSession().then(async ({data}) => {
-      if (data.session) {
-        const {data:profile}=await supabase.from("profiles").select("id,full_name,role,is_active").eq("id",data.session.user.id).maybeSingle();
-        if (profile?.is_active && ["super_admin","admin"].includes(profile.role)) setSession({user:data.session.user,profile});
-        else await supabase.auth.signOut();
+    let active = true;
+    let subscription;
+    async function restoreSession() {
+      try {
+        const { data, error } = await supabase.auth.getSession();
+        if (error) throw error;
+        if (data?.session) {
+          const { data: profile, error: profileError } = await supabase
+            .from("profiles")
+            .select("id,full_name,role,is_active")
+            .eq("id", data.session.user.id)
+            .maybeSingle();
+          if (profileError) throw profileError;
+          if (profile?.is_active && ["super_admin","admin"].includes(profile.role)) {
+            if (active) setSession({ user: data.session.user, profile });
+          } else {
+            await supabase.auth.signOut();
+          }
+        }
+      } catch (error) {
+        console.error("Namuun Admin session restore failed:", error);
+      } finally {
+        if (active) setChecking(false);
       }
-      setChecking(false);
-    });
-    const {data:{subscription}}=supabase.auth.onAuthStateChange((_event,next)=>{if(!next)setSession(null);});
-    return ()=>subscription.unsubscribe();
-  },[]);
+    }
+    restoreSession();
+    try {
+      const result = supabase.auth.onAuthStateChange((_event, next) => {
+        if (active && !next) setSession(null);
+      });
+      subscription = result.data?.subscription;
+    } catch (error) {
+      console.error("Namuun Admin auth listener failed:", error);
+    }
+    return () => {
+      active = false;
+      subscription?.unsubscribe();
+    };
+  }, []);
   async function logout(){if(supabase) await supabase.auth.signOut();setSession(null);}
   if (checking) return <div className="loading-screen"><div className="brand-mark"><Flower2/></div><span>Аюулгүй нэвтрэлтийг шалгаж байна...</span></div>;
+  if (supabaseInitError) return <main className="login-shell"><section className="login-panel"><div className="login-card"><div className="login-icon"><ShieldCheck size={24}/></div><span className="eyebrow">ADMIN PORTAL</span><h2>Системийн тохиргоо шаардлагатай</h2><p className="muted">Supabase тохиргоог шалгана уу. Админ портал ачаалж чадсангүй.</p><div className="error-box">{supabaseInitError}</div></div></section></main>;
   return session ? <Dashboard profile={session.profile} onLogout={logout}/> : <Login onLogin={setSession}/>;
 }
