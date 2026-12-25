@@ -1,0 +1,10 @@
+name = "namuun-admin"
+main = "worker.mjs"
+compatibility_date = "2026-12-25"
+workers_dev = true
+[vars]
+FIREBASE_PROJECT_ID = "namuun-admin"
+[[d1_databases]]
+binding = "DB"
+database_name = "namuun-admin-db"
+database_id = "ee7950fd-aa1a-4825-afe1-59157c320910"
