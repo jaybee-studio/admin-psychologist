@@ -58,31 +58,143 @@ export async function validateFirebase(token,projectId,fetcher=fetch){
   if(!pem)throw err('Invalid Google signing key',401);
   const key=await crypto.subtle.importKey('spki',certificateSPKI(pem),{name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'},false,['verify']);
   if(!await crypto.subtle.verify('RSASSA-PKCS1-v1_5',key,b64(parts[2]),new TextEncoder().encode(parts[0]+'.'+parts[1])))throw err('Invalid ID token signature',401);
-  // The reserved, Google-signed Firebase claim records the factor actually used
-  // during this sign-in. Enrollment alone, user metadata and phone MFA do not qualify.
-  return {email:email(c.email),sub:c.sub,mfa_verified:c.firebase?.sign_in_second_factor==='totp'};
+  return {email:email(c.email),sub:c.sub,auth_time:c.auth_time};
  }catch(e){if(e.status)throw e;throw err('Google login required',401)}
 }
 async function actor(request,env,identityOnly=false){
  const projectId=config(env),db=env.DB;
  const token=request.headers.get('Authorization')?.match(/^Bearer ([\w.-]+)$/i)?.[1];
  const a=await validateFirebase(token,projectId);
- if(!a.mfa_verified&&!identityOnly)throw err('TOTP MFA required',403);
  // Bootstrap is permitted ONLY for the one exact environment-specified email,
  // and only after verified human Google authentication. The DB prevents a second owner.
- if(a.email===email(env.ADMIN_EMAIL)){
+ if(identityOnly&&a.email===email(env.ADMIN_EMAIL)){
   await p(db,"INSERT INTO profiles(id,email,full_name,role,access_subject) SELECT ?,?,'Namuun','super_admin',? WHERE NOT EXISTS(SELECT 1 FROM profiles WHERE role='super_admin') ON CONFLICT(email) DO NOTHING",id(),a.email,a.sub).run();
  }
  let profile=await one(db,'SELECT id,email,full_name,role,is_active,access_subject FROM profiles WHERE email=? COLLATE NOCASE',a.email);
  if(!profile||!profile.is_active||profile.access_subject&&profile.access_subject!==a.sub)throw err('Staff access not authorized',403);
  if(!profile.access_subject){
+  if(!identityOnly)throw err('Claim staff access first',403);
   await p(db,'UPDATE profiles SET access_subject=?,updated_at=? WHERE id=? AND access_subject IS NULL AND is_active=1',a.sub,now(),profile.id).run();
   profile=await one(db,'SELECT id,email,full_name,role,is_active,access_subject FROM profiles WHERE id=?',profile.id);
   if(!profile||!profile.is_active||profile.access_subject!==a.sub)throw err('Staff access not authorized',403);
  }
- if(a.mfa_verified&&profile.role==='psychologist')await p(db,'UPDATE psychologists SET profile_id=? WHERE email=? COLLATE NOCASE AND profile_id IS NULL',profile.id,profile.email).run();
- return {...profile,mfa_verified:a.mfa_verified};
+ return {...profile,firebase_uid:a.sub,firebase_auth_time:a.auth_time};
 }
+
+// Independent app-level RFC6238 TOTP. Firebase supplies identity only; no native
+// Firebase MFA claim is treated as a substitute for this deterministic gate.
+// The separate master secret supplies domain-separated keys through HKDF.
+const MFA_WINDOW_MS=10*60*1000,MFA_ATTEMPT_LIMIT=5,MFA_SESSION_MS=30*60*1000;
+const encBytes=s=>new TextEncoder().encode(s);
+const hex=a=>Array.from(new Uint8Array(a),v=>v.toString(16).padStart(2,'0')).join('');
+const b64u=a=>btoa(String.fromCharCode(...new Uint8Array(a))).replace(/=+$/,'').replace(/\+/g,'-').replace(/\//g,'_');
+const randomBytes=n=>crypto.getRandomValues(new Uint8Array(n));
+const shaHex=async a=>hex(await crypto.subtle.digest('SHA-256',a));
+export function base32Encode(bytes){
+ const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let buf=0,bits=0,out='';
+ for(const v of bytes){buf=(buf<<8)|v;bits+=8;while(bits>=5){bits-=5;out+=alphabet[(buf>>bits)&31]}}
+ if(bits)out+=alphabet[(buf<<(5-bits))&31];return out;
+}
+function secretConfigured(env){
+ const v=env.MFA_MASTER_SECRET;
+ if(typeof v!=='string'||! /^[0-9a-f]{64}$/i.test(v)||/^([0-9a-f])\1{63}$/i.test(v))throw err('MFA not configured',503);
+ return Uint8Array.from(v.match(/../g),x=>parseInt(x,16));
+}
+async function mfaKeys(env){
+ const raw=secretConfigured(env),k=await crypto.subtle.importKey('raw',raw,'HKDF',false,['deriveKey']);
+ const derive=(info,alg,usage)=>crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:encBytes('namuun-mfa-v1'),info:encBytes(info)},k,alg,false,usage);
+ return {aes:await derive('factor-aes-gcm',{name:'AES-GCM',length:256},['encrypt','decrypt']),sign:await derive('session-hmac-sha256',{name:'HMAC',hash:'SHA-256',length:256},['sign','verify'])};
+}
+function factorAAD(a){return encBytes('namuun-factor-v1|'+a.id+'|'+a.firebase_uid)}
+async function encryptFactor(keys,a,secret){
+ const iv=randomBytes(12);
+ const out=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:factorAAD(a),tagLength:128},keys.aes,secret);
+ return {iv_b64:b64u(iv),ciphertext_b64:b64u(out)};
+}
+async function decryptFactor(keys,a,stored){
+ try{
+  const b=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:b64(stored.iv_b64),additionalData:factorAAD(a),tagLength:128},keys.aes,b64(stored.ciphertext_b64)));
+  if(b.length!==20)throw Error();return b;
+ }catch{throw err('Authenticator unavailable; contact administrator',503)}
+}
+export async function totpCode(secret,step){
+ if(!Number.isSafeInteger(step)||step<0)throw Error('invalid step');
+ const ctr=new Uint8Array(8);new DataView(ctr.buffer).setBigUint64(0,BigInt(step));
+ const key=await crypto.subtle.importKey('raw',secret,{name:'HMAC',hash:'SHA-1'},false,['sign']);
+ const mac=new Uint8Array(await crypto.subtle.sign('HMAC',key,ctr)),offset=mac[mac.length-1]&15;
+ const value=((mac[offset]&127)<<24)|(mac[offset+1]<<16)|(mac[offset+2]<<8)|mac[offset+3];
+ return (value%1000000).toString().padStart(6,'0');
+}
+function ctCode(a,b){let diff=a.length^b.length;for(let i=0;i<6;i++)diff|=(a.charCodeAt(i)||0)^(b.charCodeAt(i)||0);return diff===0}
+async function matchStep(secret,code,last,ms){
+ const current=Math.floor(ms/30000),steps=[current-1,current,current+1],codes=await Promise.all(steps.map(s=>totpCode(secret,s)));
+ let accepted=-1;
+ for(let i=0;i<steps.length;i++){const eq=ctCode(codes[i],code);if(eq&&steps[i]>last&&steps[i]>accepted)accepted=steps[i]}
+ return accepted;
+}
+const signedSessionText=r=>encBytes(['namuun-session-v1',r.session_hash,r.profile_id,r.firebase_uid,r.auth_time,r.issued_at_ms,r.expires_at_ms].join('|'));
+async function verifiedMfaSession(db,a,token,keys){
+ if(typeof token!=='string'||!/^v1\.[\w-]{43}\.[\w-]{43}$/.test(token))return null;
+ const [,nonce,sig]=token.split('.'),session_hash=await shaHex(b64(nonce));
+ const row=await one(db,'SELECT * FROM mfa_sessions WHERE session_hash=? AND profile_id=? AND firebase_uid=? AND auth_time=? AND revoked_at_ms IS NULL AND expires_at_ms>? AND EXISTS(SELECT 1 FROM mfa_factors f WHERE f.profile_id=mfa_sessions.profile_id AND f.firebase_uid=mfa_sessions.firebase_uid AND f.state=\'active\')',session_hash,a.id,a.firebase_uid,a.firebase_auth_time,Date.now());
+ if(!row)return null;
+ if(!await crypto.subtle.verify('HMAC',keys.sign,b64(sig),signedSessionText(row)))return null;
+ return row;
+}
+async function mfaProfile(db,a,session){
+ const factor=await one(db,'SELECT state FROM mfa_factors WHERE profile_id=? AND firebase_uid=?',a.id,a.firebase_uid);
+ return {id:a.id,full_name:a.full_name,role:a.role,is_active:!!a.is_active,mfa_required:!session,mfa_enrolled:factor?.state==='active',mfa_pending:factor?.state==='pending'};
+}
+async function mfaBegin(db,a,keys){
+ const secret=randomBytes(20);
+ try{
+  const stored=await encryptFactor(keys,a,secret);
+  const r=await actorBatch(db,a,[
+   p(db,"INSERT INTO mfa_factors(profile_id,firebase_uid,state,iv_b64,ciphertext_b64,created_at_ms)VALUES(?,?,'pending',?,?,?) ON CONFLICT(profile_id) DO NOTHING",a.id,a.firebase_uid,stored.iv_b64,stored.ciphertext_b64,Date.now()),
+   p(db,"INSERT INTO staff_audit(actor_id,event_type,target_id) SELECT ?,'mfa_enrollment_started',? WHERE changes()>0",a.id,a.id)]);
+  if(!r[1]?.meta?.changes)throw err('Authenticator already issued; enter its code or contact administrator',409);
+  return {secret:base32Encode(secret),issuer:'Namuun',account:a.email};
+ }finally{secret.fill(0)}
+}
+async function mfaConfirmOrVerify(db,a,keys,code,action){
+ const requiredState=action==='mfa_confirm'?'pending':'active',ts=Date.now(),threshold=ts-MFA_WINDOW_MS;
+ const existing=await one(db,'SELECT state FROM mfa_factors WHERE profile_id=? AND firebase_uid=?',a.id,a.firebase_uid);
+ if(existing?.state!==requiredState)throw err(requiredState==='pending'?'Pending authenticator enrollment required':'Authenticator enrollment required',409);
+ // Consume one durable attempt before any secret decryption or TOTP comparison.
+ // Atomic SQL window means concurrent requests cannot bypass rate limit.
+ const f=await one(db,"UPDATE mfa_factors SET attempt_count=CASE WHEN attempt_window_ms<=? THEN 1 ELSE attempt_count+1 END,attempt_window_ms=CASE WHEN attempt_window_ms<=? THEN ? ELSE attempt_window_ms END WHERE profile_id=? AND firebase_uid=? AND state=? AND (attempt_window_ms<=? OR attempt_count<?) AND EXISTS(SELECT 1 FROM profiles WHERE id=? AND is_active=1 AND access_subject=?) RETURNING *",threshold,threshold,ts,a.id,a.firebase_uid,requiredState,threshold,MFA_ATTEMPT_LIMIT,a.id,a.firebase_uid);
+ if(!f)throw err('Too many code attempts; wait 10 minutes',429);
+ if(typeof code!=='string'||! /^\d{6}$/.test(code))throw err('Invalid or recently used code',403);
+ const secret=await decryptFactor(keys,a,f);
+ let step;try{step=await matchStep(secret,code,f.last_step,ts)}finally{secret.fill(0)}
+ if(step<0)throw err('Invalid or recently used code',403);
+ const raw=randomBytes(32),nonce=b64u(raw),session_hash=await shaHex(raw);raw.fill(0);
+ const expires=Math.min(ts+MFA_SESSION_MS,(a.firebase_auth_time+43200)*1000);
+ if(expires<=ts)throw err('Sign in with Google again',401);
+ const session={session_hash,profile_id:a.id,firebase_uid:a.firebase_uid,auth_time:a.firebase_auth_time,issued_at_ms:ts,expires_at_ms:expires};
+ const signature=b64u(await crypto.subtle.sign('HMAC',keys.sign,signedSessionText(session)));
+ // Consume the accepted step exactly once and issue a session in the same D1
+ // batch. A concurrent/replayed step updates zero rows, therefore issues no session.
+ const rs=await actorBatch(db,a,[
+  p(db,"UPDATE mfa_factors SET state='active',confirmed_at_ms=COALESCE(confirmed_at_ms,?),last_step=?,attempt_count=0,attempt_window_ms=? WHERE profile_id=? AND firebase_uid=? AND state=? AND last_step<?",ts,step,ts,a.id,a.firebase_uid,requiredState,step),
+  p(db,'INSERT INTO mfa_sessions(session_hash,profile_id,firebase_uid,auth_time,issued_at_ms,expires_at_ms) SELECT ?,?,?,?,?,? WHERE changes()>0',session.session_hash,session.profile_id,session.firebase_uid,session.auth_time,session.issued_at_ms,session.expires_at_ms),
+  p(db,'UPDATE mfa_sessions SET revoked_at_ms=? WHERE profile_id=? AND session_hash<>? AND revoked_at_ms IS NULL AND EXISTS(SELECT 1 FROM mfa_sessions WHERE session_hash=? AND profile_id=?)',ts,a.id,session_hash,session_hash,a.id),
+  p(db,"INSERT INTO staff_audit(actor_id,event_type,target_id) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM mfa_sessions WHERE session_hash=? AND profile_id=?)",a.id,action==='mfa_confirm'?'mfa_enrolled':'mfa_verified',a.id,session_hash,a.id),
+  // Prune old expired records for this user. Audit records never contain key material.
+  p(db,'DELETE FROM mfa_sessions WHERE profile_id=? AND expires_at_ms<?',a.id,ts-86400000)
+ ]);
+ if(!rs[1]?.meta?.changes||!rs[2]?.meta?.changes)throw err('Invalid or recently used code',403);
+ return {mfa_token:'v1.'+nonce+'.'+signature,expires_at:new Date(expires).toISOString()};
+}
+async function mfaLogout(db,a,session){
+ if(!session)throw err('MFA required',403);
+ await actorBatch(db,a,[
+  p(db,'UPDATE mfa_sessions SET revoked_at_ms=? WHERE session_hash=? AND profile_id=? AND revoked_at_ms IS NULL',Date.now(),session.session_hash,a.id),
+  audit(db,a,'mfa_logout',a.id)
+ ]);
+ return {revoked:true};
+}
+
 async function assigned(db,a,q){if(isAdmin(a))return;if(!await one(db,'SELECT 1 FROM psychologists WHERE id=? AND profile_id=?',q,a.id))throw err('Not assigned',403)}
 async function actorBatch(db,a,ops,guardQ=null){
  const k=id(),l=id(),stmts=[p(db,"INSERT INTO mutation_guard(id,actor_id,actor_role,guard_type)VALUES(?,?,?,'actor')",k,a.id,a.role),...ops];
@@ -275,7 +387,7 @@ async function workspaceRecordManage(db,a,action,x){
 async function rpc(db,a,payload){
  const name=payload.name,args=asObj(payload.args),action=args.p_action,x=asObj(args.p_payload);
  switch(name){
-  case 'claim_staff_access':return {id:a.id,full_name:a.full_name,role:a.role,is_active:!!a.is_active,mfa_required:!a.mfa_verified};
+  case 'claim_staff_access':throw err('Identity endpoint must be handled before private data',403);
   case 'staff_access_manage':return staffAccessManage(db,a,args);
   case 'staff_access_list':owner(a);return (await all(db,'SELECT id,email,full_name,role,is_active,created_at FROM profiles WHERE EXISTS(SELECT 1 FROM profiles WHERE id=? AND is_active=1 AND role=\'super_admin\') ORDER BY created_at',a.id)).map(r=>rowShape('profiles',r));
   case 'staff_audit_list':owner(a);return all(db,'SELECT * FROM staff_audit WHERE EXISTS(SELECT 1 FROM profiles WHERE id=? AND is_active=1 AND role=\'super_admin\') ORDER BY created_at DESC LIMIT 500',a.id);
@@ -332,7 +444,7 @@ export default {
   const path=new URL(request.url).pathname.replace(/^\/admin(?=\/api\/)/,'');
   const origin=request.headers.get('Origin');
   if(origin&&origin!==ORIGIN)return json({data:null,error:{message:'Origin denied'}},403);
-  if(request.method==='OPTIONS'&&(path==='/api/query'||path==='/api/rpc')&&origin===ORIGIN)return new Response(null,{status:204,headers:{'Access-Control-Allow-Origin':ORIGIN,'Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'authorization, content-type','Access-Control-Max-Age':'600','Vary':'Origin'}});
+  if(request.method==='OPTIONS'&&(path==='/api/query'||path==='/api/rpc')&&origin===ORIGIN)return new Response(null,{status:204,headers:{'Access-Control-Allow-Origin':ORIGIN,'Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'authorization, content-type, x-namuun-mfa','Access-Control-Max-Age':'600','Vary':'Origin'}});
   if(request.method!=='POST')return cors(json({data:null,error:{message:'Method not allowed'}},405),origin);
   if(!['/api/query','/api/rpc','/api/intake'].includes(path))return cors(json({data:null,error:{message:'Not found'}},404),origin);
   try{
@@ -342,17 +454,22 @@ export default {
     if(origin||!env.DB||!await equalSecret(request.headers.get('Authorization')?.match(/^Bearer (.+)$/i)?.[1],env.BOOKING_INTAKE_SECRET))throw err('Server credentials required',401);
     return json({data:await intake(env.DB,await body(request)),error:null});
    }
-   const payload=await body(request);
-   const identityOnly=path==='/api/rpc'&&payload.name==='claim_staff_access';
-   const a=await actor(request,env,identityOnly);
-   // A verified, allowlisted Google identity may learn only its own profile and
-   // whether a TOTP challenge is required. No other reads, writes or maintenance.
-   if(identityOnly)return cors(json({data:await rpc(env.DB,a,payload),error:null}),origin);
-   // Expiry maintenance runs only after a verified active staff TOTP login.
+   const payload=await body(request),name=path==='/api/rpc'?payload.name:null;
+   const identityOnly=['claim_staff_access','mfa_begin','mfa_confirm','mfa_verify','mfa_logout'].includes(name);
+   const keys=await mfaKeys(env),a=await actor(request,env,identityOnly);
+   const session=await verifiedMfaSession(env.DB,a,request.headers.get('X-Namuun-MFA'),keys);
+   if(name==='claim_staff_access')return cors(json({data:await mfaProfile(env.DB,a,session),error:null}),origin);
+   if(name==='mfa_begin')return cors(json({data:await mfaBegin(env.DB,a,keys),error:null}),origin);
+   if(name==='mfa_confirm'||name==='mfa_verify')return cors(json({data:await mfaConfirmOrVerify(env.DB,a,keys,asObj(payload.args).p_code,name),error:null}),origin);
+   if(name==='mfa_logout')return cors(json({data:await mfaLogout(env.DB,a,session),error:null}),origin);
+   if(!session)throw err('MFA required',403);
+   if(a.role==='psychologist')await actorBatch(env.DB,a,[p(env.DB,'UPDATE psychologists SET profile_id=? WHERE email=? COLLATE NOCASE AND profile_id IS NULL',a.id,a.email)]);
+   // Expiry maintenance runs only after a verified active staff MFA session.
    await p(env.DB,"UPDATE bookings SET status='expired',updated_by=NULL,updated_at=? WHERE status='pending' AND hold_expires_at<=?",now(),now()).run();
    const result=path==='/api/query'?await query(env.DB,a,payload):{data:await rpc(env.DB,a,payload),error:null};
    return cors(json(result),origin);
   }catch(e){const safe=sanitizedError(e);return cors(json({data:null,error:{message:safe.message}},safe.status),origin);}
  }
 };
+
 
