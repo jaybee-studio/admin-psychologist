@@ -2,6 +2,7 @@ name = "namuun-admin"
 main = "worker.mjs"
 compatibility_date = "2026-12-25"
 workers_dev = true
+keep_vars = true
 [vars]
 FIREBASE_PROJECT_ID = "namuun-admin"
 [[d1_databases]]
