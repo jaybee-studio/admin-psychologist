@@ -15,10 +15,12 @@ const cert=seq(seq(der(0xa0,der(2,Buffer.from([2]))),der(2,Buffer.from([1])),seq
 const certificate='-----BEGIN CERTIFICATE-----\n'+cert.toString('base64')+'\n-----END CERTIFICATE-----';
 assert.deepEqual(Buffer.from(certificateSPKI(certificate)),spki);
 const fakeFetch=async(u)=>{assert.equal(u,CERT_URL);return new Response(JSON.stringify({test:certificate}),{headers:{'Cache-Control':'max-age=300'}})};
-const n=Math.floor(Date.now()/1000),project='namuun-test',claims={iss:'https://securetoken.google.com/'+project,aud:project,sub:'synthetic-uid',iat:n-1,auth_time:n-10,exp:n+3599,email:'owner@example.invalid',email_verified:true,firebase:{sign_in_provider:'google.com'}};
+const n=Math.floor(Date.now()/1000),project='namuun-test',claims={iss:'https://securetoken.google.com/'+project,aud:project,sub:'synthetic-uid',iat:n-1,auth_time:n-10,exp:n+3599,email:'owner@example.invalid',email_verified:true,firebase:{sign_in_provider:'google.com',sign_in_second_factor:'totp'}};
 const enc=obj=>Buffer.from(JSON.stringify(obj)).toString('base64url');
 function token(c=claims,h={alg:'RS256',kid:'test'}){const t=enc(h)+'.'+enc(c);return t+'.'+sign('RSA-SHA256',Buffer.from(t),privateKey).toString('base64url')}
 assert.equal((await validateFirebase(token(),project,fakeFetch)).email,'owner@example.invalid');
+assert.equal((await validateFirebase(token(),project,fakeFetch)).mfa_verified,true);
+assert.equal((await validateFirebase(token({...claims,firebase:{sign_in_provider:'google.com'}}),project,fakeFetch)).mfa_verified,false);
 for(const bad of [{aud:'different'},{iss:'https://evil.invalid'},{exp:n-20},{iat:n+1000},{email_verified:false},{firebase:{sign_in_provider:'password'}},{sub:''},{auth_time:n+1000}])
  await assert.rejects(validateFirebase(token({...claims,...bad}),project,fakeFetch));
 await assert.rejects(validateFirebase(token(claims,{alg:'none',kid:'test'}),project,fakeFetch));
@@ -36,6 +38,10 @@ const outsider=token({...claims,email:'unknown@example.invalid',sub:'unknown-uid
 const practitioner=token({...claims,email:'psych@example.invalid',sub:'psych-uid'});
 const manager=token({...claims,email:'manager@example.invalid',sub:'manager-uid'});
 const ownerToken=token();
+const owner1FA=token({...claims,firebase:{sign_in_provider:'google.com'}});
+const ownerPhoneMFA=token({...claims,firebase:{sign_in_provider:'google.com',sign_in_second_factor:'phone'}});
+const ownerTamperedMFA=owner1FA.split('.')[0]+'.'+enc(claims)+'.'+owner1FA.split('.')[2];
+const practitioner1FA=token({...claims,email:'psych@example.invalid',sub:'psych-uid',firebase:{sign_in_provider:'google.com'}});
 async function request(path,body,t=ownerToken,origin='https://namuun.site'){const headers={'Content-Type':'application/json'};if(t)headers.Authorization='Bearer '+t;if(origin)headers.Origin=origin;const r=await workerEntry.fetch(new Request('https://namuun.site'+path,{method:'POST',headers,body:JSON.stringify(body)}),env);return {status:r.status,...await r.json()}}
 const call=(name,args={},t)=>request('/admin/api/rpc',{name,args},t);
 const act=(name,action,payload,t)=>call(name,{p_action:action,p_payload:payload},t);
@@ -44,7 +50,19 @@ function ok(r){assert.equal(r.status,200,JSON.stringify(r));return r.data}
 assert.equal((await call('claim_staff_access',{},outsider)).status,403);
 assert.equal((await request('/api/query',{table:'clients'},null)).status,401);
 assert.equal((await request('/api/query',{table:'clients'},ownerToken,'https://evil.invalid')).status,403);
-const own=ok(await call('claim_staff_access'));assert.equal(own.role,'super_admin');
+const enroll=ok(await call('claim_staff_access',{},owner1FA));assert.equal(enroll.role,'super_admin');assert.equal(enroll.mfa_required,true);assert.deepEqual(Object.keys(enroll).sort(),['full_name','id','is_active','mfa_required','role']);
+for(const mfaMissing of [owner1FA,ownerPhoneMFA]){
+ assert.equal(ok(await call('claim_staff_access',{},mfaMissing)).mfa_required,true);
+ assert.equal((await get('clients',mfaMissing)).status,403);
+ assert.equal((await call('staff_access_list',{},mfaMissing)).status,403);
+ assert.equal((await call('staff_access_manage',{p_action:'add',p_email:'bad@example.invalid',p_full_name:'Denied',p_role:'admin'},mfaMissing)).status,403);
+ assert.equal((await act('workspace_record_manage','service_save',{name:'Denied',duration_minutes:60,price:100},mfaMissing)).status,403);
+ assert.equal((await request('/api/intake',{foo:'bar'},mfaMissing,null)).status,401);
+}
+assert.equal((await get('clients',ownerTamperedMFA)).status,401);
+assert.equal(sq.prepare('SELECT COUNT(*) n FROM services').get().n,0);
+assert.equal(sq.prepare('SELECT COUNT(*) n FROM profiles').get().n,1);
+const own=ok(await call('claim_staff_access'));assert.equal(own.role,'super_admin');assert.equal(own.mfa_required,false);
 ok(await call('staff_access_manage',{p_action:'add',p_email:'psych@example.invalid',p_full_name:'Synthetic Psych',p_role:'psychologist'}));
 ok(await call('staff_access_manage',{p_action:'add',p_email:'manager@example.invalid',p_full_name:'Synthetic Manager',p_role:'admin'}));
 assert.equal(ok(await call('claim_staff_access',{},manager)).role,'admin');
@@ -52,6 +70,8 @@ assert.equal((await call('staff_access_manage',{p_action:'disable',p_email:'psyc
 assert.equal((await call('staff_access_manage',{p_action:'disable',p_email:claims.email})).status,403);
 const pa=ok(await act('psychologist_manage','save',{display_name:'Synthetic Psych',email:'psych@example.invalid'})).id;
 const pb=ok(await act('psychologist_manage','save',{display_name:'Other Psych'})).id;
+assert.equal(ok(await call('claim_staff_access',{},practitioner1FA)).mfa_required,true);
+assert.equal((await get('psychologists',practitioner1FA)).status,403);
 assert.equal(ok(await call('claim_staff_access',{},practitioner)).role,'psychologist');
 assert.equal(ok(await get('psychologists',practitioner)).length,1);
 const service=ok(await act('workspace_record_manage','service_save',{name:'Example',duration_minutes:60,price:100})).id;
@@ -82,5 +102,5 @@ const confirmed=ok(await act('booking_manage','confirm',{id:rec.id}));assert.equ
 assert.ok(ok(await get('notification_jobs',ownerToken)).some(r=>r.type==='booking_confirmed'));
 ok(await call('staff_access_manage',{p_action:'disable',p_email:'psych@example.invalid'}));
 assert.equal((await get('bookings',practitioner)).status,403);
-console.log('D1-compatible API tests passed: verified login, roles/disable, isolated reads, atomic booking overlap, rejected schedule edits, idempotent intake, confirmation queue, origin and secret denial');
+console.log('D1-compatible API tests passed: TOTP requirement/1FA+phone MFA denials, unchanged claim-only profile, tampered MFA denied, verified login, roles/disable, isolated reads, atomic booking overlap, rejected schedule edits, idempotent intake, confirmation queue, origin and secret denial');
 
