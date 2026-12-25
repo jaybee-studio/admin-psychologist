@@ -38,7 +38,7 @@ export default {
     if(request.method==="OPTIONS") return reply(204);
     if(request.method!=="POST") return reply(405,{ok:false});
     if(!(request.headers.get("Content-Type")||"").startsWith("application/json")) return reply(415,{ok:false});
-    if(!env.TELEGRAM_BOT_TOKEN||!/^-[0-9]+$/.test(env.TELEGRAM_CHAT_ID||"")||!env.TURNSTILE_SECRET)
+    if(!env.TELEGRAM_BOT_TOKEN||!/^-\d+$/.test(env.TELEGRAM_CHAT_ID||"")||!env.TURNSTILE_SECRET)
       return reply(503,{ok:false,reason:"not_configured"});
     let data;
     try{data=await boundedJson(request)}catch{return reply(400,{ok:false,reason:"invalid"})}
@@ -80,16 +80,17 @@ export default {
     // MFA, service assignments, client notice and live intake are approved.
     // Telegram delivery remains independent and unchanged if intake is unavailable.
     let adminSaved=false;
-    if(env.ADMIN_INTAKE_ENABLED==="true" && typeof env.ADMIN_INTAKE_SECRET==="string" && env.ADMIN_INTAKE_SECRET.length>=32 && data.service){
+    if(env.ADMIN_INTAKE_ENABLED==="true" && typeof env.ADMIN_INTAKE_SECRET==="string" && env.ADMIN_INTAKE_SECRET.length>=32){
       const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode("namuun-booking:"+token));
       const key=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
-      const payload={request_key:key,service_name:data.service,start_at:date+"T"+time+":00+08:00",full_name:name,phone:tel,mode:online?"online":"onsite",timezone:online?data.timezone:"Asia/Ulaanbaatar",...(online?{location:data.location.trim(),email:data.email.trim()}: {})};
+      const payload={request_key:key,service_name:data.service||"Үйлчилгээ тодорхойлоогүй",start_at:date+"T"+time+":00+08:00",full_name:name,phone:tel,mode:online?"online":"onsite",timezone:online?data.timezone:"Asia/Ulaanbaatar",...(online?{location:data.location.trim(),email:data.email.trim()}: {})};
       try{
         const resp=await fetch("https://namuun-admin.jakj8334.workers.dev/api/intake",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+env.ADMIN_INTAKE_SECRET},body:JSON.stringify(payload),signal:AbortSignal.timeout(5000)});
-        const result=await resp.json();adminSaved=resp.ok&&result?.data?.id&&result?.data?.status==="pending";
+        if(resp.status===429)return reply(429,{ok:false,reason:"rate_limit"});
+        const result=await resp.json();adminSaved=Boolean(resp.ok&&result?.data?.id&&["pending","converted","cancelled"].includes(result?.data?.status)&&result?.data?.appointment_confirmed===false);
       }catch{/* Never log client details or the secret. Existing Telegram flow continues. */}
     }
-    const text=["Сайн сонсогч • Цаг авах шинэ хүсэлт","Нэр: "+name,"Утас: "+tel,...(data.service?["Үйлчилгээ: "+data.service]:[]),"Хэлбэр: "+mode,"Сонгосон цаг: "+date+" "+time+" (Улаанбаатар, UTC+8)",...extra,"Цаг хараахан баталгаажаагүй."].join("\n");
+    const text=["Сайн сонсогч • Цаг авах шинэ хүсэлт","Нэр: "+name,"Утас: "+tel,...(data.service?["Үйлчилгээ: "+data.service]:[]),"Хэлбэр: "+mode,"Сонгосон цаг: "+date+" "+time+" (Улаанбаатар, UTC+8)",...extra,...(env.ADMIN_INTAKE_ENABLED==="true"&&!adminSaved?["Админ системд автоматаар бүртгэгдээгүй; гараар нягтална уу."]:[]),"Цаг хараахан баталгаажаагүй."].join("\n");
     try{
       const res=await fetch("https://api.telegram.org/bot"+env.TELEGRAM_BOT_TOKEN+"/sendMessage",{
         method:"POST",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(8500),
@@ -97,7 +98,7 @@ export default {
       });
       const json=await res.json();
       if(res.ok&&json.ok===true&&json.result?.message_id&&String(json.result?.chat?.id)===env.TELEGRAM_CHAT_ID) return reply(200,{ok:true,admin_saved:Boolean(adminSaved)});
-      return reply(502,{ok:false,reason:"delivery"});
-    }catch{return reply(504,{ok:false,reason:"uncertain"})}
+      return adminSaved?reply(200,{ok:true,admin_saved:true,telegram_delivered:false}):reply(502,{ok:false,reason:"delivery"});
+    }catch{return adminSaved?reply(200,{ok:true,admin_saved:true,telegram_delivered:false}):reply(504,{ok:false,reason:"uncertain"})}
   }
 };
