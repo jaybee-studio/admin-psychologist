@@ -2,7 +2,7 @@
 // No real D1, Firebase, client data, or network requests.
 import workerEntry,{validateFirebase,certificateSPKI,totpCode} from './worker.mjs';
 import {readFileSync} from 'node:fs';
-const SCHEMA=readFileSync(new URL('./schema.sql',import.meta.url),'utf8')+readFileSync(new URL('./mfa-app.sql',import.meta.url),'utf8');
+const SCHEMA=readFileSync(new URL('./schema.sql',import.meta.url),'utf8')+readFileSync(new URL('./mfa-app.sql',import.meta.url),'utf8')+readFileSync(new URL('./website-requests.sql',import.meta.url),'utf8');
 const CERT_URL='https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 const addMinutes=(v,m)=>new Date(+new Date(v)+m*60000).toISOString();
 
@@ -63,6 +63,18 @@ const pa=ok(await act('psychologist_manage','save',{display_name:'Synthetic Psyc
 const pb=ok(await act('psychologist_manage','save',{display_name:'Other Psych'})).id;
 await enroll(practitioner);assert.equal(ok(await call('claim_staff_access',{},practitioner)).role,'psychologist');
 assert.equal(ok(await get('psychologists',practitioner)).length,1);
+const earlyStart=new Date(Date.now()+86400000);earlyStart.setUTCSeconds(0,0);
+const earlyPayload={request_key:'synthetic-before-services-001',service_name:'Unconfigured example consultation',start_at:earlyStart.toISOString(),full_name:'Synthetic Unassigned',phone:'12345678',mode:'onsite',timezone:'Asia/Ulaanbaatar',journal:'MUST_NOT_STORE_CLINICAL_DATA'};
+assert.equal((await request('/api/intake',earlyPayload,env.BOOKING_INTAKE_SECRET,null)).status,503);
+env.BOOKING_INTAKE_ENABLED='true';
+assert.equal((await request('/api/intake',earlyPayload,env.BOOKING_INTAKE_SECRET,'https://namuun.site')).status,401);
+const unassigned=ok(await request('/api/intake',earlyPayload,env.BOOKING_INTAKE_SECRET,null));assert.equal(unassigned.status,'pending');assert.equal(unassigned.appointment_confirmed,false);
+assert.equal(sq.prepare('SELECT COUNT(*) n FROM bookings').get().n,0);assert.equal(sq.prepare('SELECT COUNT(*) n FROM services').get().n,0);assert.equal(sq.prepare('SELECT COUNT(*) n FROM clients').get().n,0);
+const earlyRows=ok(await get('website_requests',manager));assert.equal(earlyRows.length,1);assert.equal(earlyRows[0].service_name,earlyPayload.service_name);assert.ok(!JSON.stringify(earlyRows).includes('MUST_NOT_STORE_CLINICAL_DATA'));assert.ok(!Object.hasOwn(earlyRows[0],'request_key'));
+assert.equal((await get('website_requests',practitioner)).status,403);assert.equal((await act('website_request_manage','cancel',{id:unassigned.id},practitioner)).status,403);
+assert.equal((await get('website_requests',nativeOnly)).status,403);
+const rejected=ok(await act('website_request_manage','cancel',{id:unassigned.id},manager));assert.equal(rejected.status,'cancelled');
+assert.equal((await act('website_request_manage','cancel',{id:unassigned.id})).status,409);
 const service=ok(await act('workspace_record_manage','service_save',{name:'Example',duration_minutes:60,price:100})).id;
 for(const q of [pa,pb]){
  ok(await act('psychologist_manage','set_services',{id:q,service_ids:[service]}));
@@ -86,14 +98,27 @@ assert.equal((await request('/api/intake',{foo:'bar'},ownerToken,null)).status,4
 const intakePayload={request_key:'synthetic-idempotency-key-001',psychologist_id:pa,service_id:service,start_at:end,full_name:'External Test',phone:'12345678',mode:'online',timezone:'Asia/Manila',location:'Synthetic Manila',email:'client@example.invalid'};
 const rec=ok(await request('/api/intake',intakePayload,env.BOOKING_INTAKE_SECRET,null));
 const rec2=ok(await request('/api/intake',intakePayload,env.BOOKING_INTAKE_SECRET,null));assert.equal(rec.id,rec2.id);assert.equal(rec2.duplicate,true);
+assert.equal(rec.status,'pending');assert.equal(rec.appointment_confirmed,false);assert.equal(ok(await get('bookings',practitioner)).length,1);
+const beforeClients=sq.prepare('SELECT COUNT(*) n FROM clients').get().n;
+assert.equal((await act('website_request_manage','assign',{id:rec.id,psychologist_id:pa,service_id:service,start_at:start})).status,409);
+assert.equal(sq.prepare('SELECT COUNT(*) n FROM clients').get().n,beforeClients);
+assert.equal(ok(await get('website_requests',ownerToken,{filters:[{column:'id',op:'eq',value:rec.id}],single:true})).status,'pending');
+const converted=ok(await act('website_request_manage','assign',{id:rec.id,psychologist_id:pa,service_id:service}));assert.equal(converted.status,'converted');assert.equal(converted.booking.status,'pending');assert.equal(converted.booking.mode,'online');assert.equal(converted.booking.timezone,'Asia/Manila');
 assert.equal(ok(await get('bookings',practitioner)).length,2);
-const confirmed=ok(await act('booking_manage','confirm',{id:rec.id}));assert.equal(confirmed.status,'confirmed');
+assert.equal((await act('website_request_manage','assign',{id:rec.id,psychologist_id:pa,service_id:service})).status,409);
+assert.equal((await act('website_request_manage','cancel',{id:rec.id})).status,409);
+const duplicateAfterAssign=ok(await request('/api/intake',intakePayload,env.BOOKING_INTAKE_SECRET,null));assert.equal(duplicateAfterAssign.id,rec.id);assert.equal(duplicateAfterAssign.status,'converted');assert.equal(duplicateAfterAssign.appointment_confirmed,false);
+const confirmed=ok(await act('booking_manage','confirm',{id:converted.assigned_booking_id}));assert.equal(confirmed.status,'confirmed');
 assert.ok(ok(await get('notification_jobs',ownerToken)).some(r=>r.type==='booking_confirmed'));
+const directConfirm=ok(await request('/api/intake',{...intakePayload,request_key:'synthetic-direct-confirm-002',start_at:addMinutes(end,60)},env.BOOKING_INTAKE_SECRET,null));const explicit=ok(await act('website_request_manage','assign',{id:directConfirm.id,psychologist_id:pa,service_id:service,status:'confirmed'}));assert.equal(explicit.booking.status,'confirmed');assert.ok(ok(await get('notification_jobs',ownerToken)).some(r=>r.booking_id===explicit.assigned_booking_id&&r.type==='booking_confirmed'));
+assert.ok(ok(await call('staff_audit_list')).some(r=>r.event_type==='website_request_assigned'&&r.target_id===rec.id));
+assert.ok(ok(await call('staff_audit_list')).some(r=>r.event_type==='website_request_cancelled'&&r.target_id===unassigned.id));
+const legacyKey='synthetic-legacy-intake-001';sq.prepare('UPDATE bookings SET request_key=? WHERE id=?').run(legacyKey,b2);const legacy=ok(await request('/api/intake',{...earlyPayload,request_key:legacyKey},env.BOOKING_INTAKE_SECRET,null));assert.equal(legacy.id,b2);assert.equal(legacy.duplicate,true);assert.equal(legacy.appointment_confirmed,false);
 ok(await call('staff_access_manage',{p_action:'disable',p_email:'psych@example.invalid'}));
 assert.equal((await get('bookings',practitioner)).status,403);
 ok(await call('staff_access_manage',{p_action:'enable',p_email:'psych@example.invalid'}));assert.equal((await get('bookings',practitioner)).status,403);assert.equal(ok(await call('claim_staff_access',{},practitioner)).mfa_required,true);
 ok(await call('staff_access_manage',{p_action:'add',p_email:'rate@example.invalid',p_full_name:'Rate Test',p_role:'admin'}));const rateToken=token({...claims,email:'rate@example.invalid',sub:'rate-uid'});const rateSeed=ok(await call('mfa_begin',{},rateToken));assert.equal(rateSeed.secret.length,32);for(let i=0;i<5;i++)assert.equal((await call('mfa_confirm',{p_code:'wrong'},rateToken)).status,403);assert.equal((await call('mfa_confirm',{p_code:'wrong'},rateToken)).status,429);
 const challenge2=await totpCode(ownerFactor.raw,Math.floor(Date.now()/30000)+1);const renewed=ok(await call('mfa_verify',{p_code:challenge2},ownerToken));assert.equal((await get('bookings')).status,403);sessions.set(ownerToken,renewed.mfa_token);assert.ok(ok(await get('bookings')).length);ok(await call('mfa_logout'));assert.equal((await get('bookings')).status,403);
-console.log('D1-compatible app MFA API tests passed: RFC6238 vector, no secret plaintext, enrollment once, 1FA denial, invalid/tampered/session binding/native fallback denial, replay, rate limit, revoke on staff disable, logout; verified login, roles/disable, isolated reads, atomic booking overlap, rejected schedule edits, idempotent intake, confirmation queue, origin and secret denial');
+console.log('D1-compatible app MFA API tests passed: RFC6238 vector, no secret plaintext, enrollment once, 1FA denial, invalid/tampered/session binding/native fallback denial, replay, rate limit, revoke on staff disable, logout; verified login, roles/disable, isolated reads, atomic booking overlap, rejected schedule edits, idempotent unassigned request intake with zero services, no invented appointment, explicit enable gate, no clinical data, admin-only inbox, atomic conflict rollback, assignment/cancel audit and immutability, confirmation queue, legacy dedup, origin and secret denial');
 
 
