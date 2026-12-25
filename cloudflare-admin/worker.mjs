@@ -9,7 +9,7 @@ const decode=s=>JSON.parse(new TextDecoder().decode(b64(s)));
 const email=v=>{const s=String(v??'').trim().toLowerCase();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)||s.length>254)throw err('Invalid email');return s};
 const optEmail=v=>v?email(v):null;
 const str=(v,max,min=0)=>{if(typeof v!=='string'||v.trim().length<min||v.trim().length>max)throw err('Invalid text');return v.trim()};
-const uuid=v=>{if(typeof v!=='string'||! /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(v))throw err('Invalid record id');return v};
+const uuid=v=>{if(typeof v!=='string'||! /^(?:[\da-f]{32}|[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})$/i.test(v))throw err('Invalid record id');return v};
 const time=v=>{if(typeof v!=='string'||!/(?:Z|[+-]\d{2}:\d{2})$/.test(v)||!Number.isFinite(+new Date(v)))throw err('Explicit timezone offset required');const d=new Date(v);if(d.getUTCSeconds()!==0||d.getUTCMilliseconds()!==0)throw err('Use whole-minute appointment times');return d.toISOString()};
 const duration=v=>{const n=Number(v);if(!Number.isInteger(n)||n<15||n>240)throw err('Invalid duration');return n};
 const money=v=>{const n=Number(v);if(v===null||v===''||!Number.isFinite(n)||n<0||n>1e10||Math.abs(n*100-Math.round(n*100))>0.0001)throw err('Invalid price');return n};
@@ -51,7 +51,7 @@ export async function validateFirebase(token,projectId,fetcher=fetch){
   const parts=token.split('.');if(parts.length!==3||parts.some(s=>!s||!/^[\w-]+$/.test(s)))throw err('Invalid ID token',401);
   const h=decode(parts[0]),c=decode(parts[1]);if(h.alg!=='RS256'||typeof h.kid!=='string'||h.kid.length>200)throw err('Invalid ID token',401);
   const t=Math.floor(Date.now()/1000);
-  if(c.iss!=='https://securetoken.google.com/'+projectId||c.aud!==projectId||!Number.isFinite(c.exp)||c.exp<=t||!Number.isFinite(c.iat)||c.iat>t+60||!Number.isFinite(c.auth_time)||c.auth_time>t+60||(c.nbf!==undefined&&(!Number.isFinite(c.nbf)||c.nbf>t+60))||c.exp<=c.iat||c.exp-c.iat>3700||c.firebase?.sign_in_provider!=='google.com'||c.firebase?.tenant!=null||c.email_verified!==true)
+  if(c.iss!=='https://securetoken.google.com/'+projectId||c.aud!==projectId||!Number.isFinite(c.exp)||c.exp<=t||!Number.isFinite(c.iat)||c.iat>t+60||!Number.isFinite(c.auth_time)||c.auth_time>t+60||c.auth_time<t-43200||(c.nbf!==undefined&&(!Number.isFinite(c.nbf)||c.nbf>t+60))||c.exp<=c.iat||c.exp-c.iat>3700||c.firebase?.sign_in_provider!=='google.com'||c.firebase?.tenant!=null||c.email_verified!==true)
    throw err('Invalid Google ID token',401);
   if(typeof c.sub!=='string'||!c.sub||c.sub.length>128||!c.email)throw err('Verified Google login required',401);
   let keys=await certs(false,fetcher),pem=Object.hasOwn(keys,h.kid)?keys[h.kid]:null;if(!pem){keys=await certs(true,fetcher);pem=Object.hasOwn(keys,h.kid)?keys[h.kid]:null}
@@ -114,7 +114,7 @@ function scope(table,a){
  }[table];
  if(cond.includes('?'))args.push(a.id);return [fresh+' AND '+cond,args];
 }
-function rowShape(table,r){
+function rowShape(table,r){if(!r)throw err('Record not available',404);
  if(r.specialties!==undefined){try{r.specialties=JSON.parse(r.specialties)}catch{r.specialties=[]}}
  for(const field of ['is_active','is_available'])if(field in r)r[field]=!!r[field];
  if(table==='bookings'){
@@ -132,7 +132,7 @@ async function query(db,a,payload){
   if(!settings[table].includes(col))throw err('Unsupported filter');
   if(op==='in'){if(!Array.isArray(v)||!v.length||v.length>100)throw err('Invalid filter value');where+=' AND t.'+col+' IN ('+v.map(()=>'?').join(',')+')';values.push(...v.map(x=>typeof x==='boolean'?Number(x):x));}
   else if(v===null&&(op==='eq'||op==='neq'))where+=' AND t.'+col+(op==='eq'?' IS NULL':' IS NOT NULL');
-  else {const operator={eq:'=',neq:'<>',gte:'>=',gt:'>',lte:'<=',lt:'<'}[op];if(!operator||typeof v==='object'||v===undefined)throw err('Unsupported filter');where+=' AND t.'+col+operator+'?';values.push(typeof v==='boolean'?Number(v):v)}
+  else {const ops={eq:'=',neq:'<>',gte:'>=',gt:'>',lte:'<=',lt:'<'};const operator=Object.hasOwn(ops,op)?ops[op]:null;if(!operator||typeof v==='object'||v===undefined)throw err('Unsupported filter');where+=' AND t.'+col+operator+'?';values.push(typeof v==='boolean'?Number(v):v)}
  }
  const order=payload.order?(Array.isArray(payload.order)?payload.order:[payload.order]):[];
  let ordering='';if(order.length>3)throw err('Invalid order');
@@ -172,7 +172,7 @@ async function bookingManage(db,a,action,x){
   const st=x.status??'confirmed';if(!['pending','confirmed'].includes(st))throw err('Invalid status');
   const bid=id();
   ops.push(p(db,'INSERT INTO bookings(id,client_id,psychologist_id,service_id,start_at,end_at,status,hold_expires_at,source,mode,timezone,location,booking_email,price_snapshot,updated_by)VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',bid,c,q,sid,start,end,st,st==='pending'?addMinutes(now(),120):null,'admin',ctx.mode,ctx.timezone,ctx.location,ctx.booking_email,s.price,a.id));
-  ops.push(audit(db,a,'booking_create',bid));await actorBatch(db,a,ops);return one(db,'SELECT * FROM bookings WHERE id=?',bid);
+  ops.push(audit(db,a,'booking_create',bid));await actorBatch(db,a,ops);return (await query(db,a,{table:'bookings',filters:[{column:'id',op:'eq',value:bid}],single:true})).data;
  }
  if(!['reschedule','confirm','cancel','complete'].includes(action))throw err('Unknown booking action');
  const bid=uuid(x.id);const b=await one(db,'SELECT * FROM bookings WHERE id=?',bid);if(!b)throw err('Booking not found',404);await assigned(db,a,b.psychologist_id);
@@ -195,7 +195,7 @@ async function bookingManage(db,a,action,x){
  sql+=' WHERE id=? AND status=? AND updated_at=? AND psychologist_id=? AND (?=1 OR EXISTS(SELECT 1 FROM psychologists WHERE id=? AND profile_id=?))';
  params.push(bid,b.status,b.updated_at,b.psychologist_id,Number(isAdmin(a)),newQ,a.id);
  const results=await actorBatch(db,a,[p(db,sql,...params)]);if(!results[1]?.meta?.changes)throw err('Booking changed; reload and retry',409);
- return one(db,'SELECT * FROM bookings WHERE id=?',bid);
+ return (await query(db,a,{table:'bookings',filters:[{column:'id',op:'eq',value:bid}],single:true})).data;
 }
 
 async function psychologistManage(db,a,action,x){
@@ -231,7 +231,7 @@ async function psychologistManage(db,a,action,x){
   exceptionId=uuid(x.exception_id);if(!await one(db,'SELECT id FROM availability_exceptions WHERE id=? AND psychologist_id=?',exceptionId,q))throw err('Exception not found',404);
   ops.push(p(db,'DELETE FROM availability_exceptions WHERE id=? AND psychologist_id=?',exceptionId,q));
  }else if(action==='set_services'){
-  if(!Array.isArray(x.service_ids)||x.service_ids.length>100)throw err('Invalid service assignment');guard=q;
+  if(!Array.isArray(x.service_ids)||x.service_ids.length>50)throw err('Invalid service assignment');guard=q;
   ops.push(p(db,'DELETE FROM psychologist_services WHERE psychologist_id=?',q));
   for(const sid of [...new Set(x.service_ids.map(uuid))]){
    if(!await one(db,'SELECT id FROM services WHERE id=? AND is_active=1',sid))throw err('Service unavailable');
@@ -267,8 +267,7 @@ async function workspaceRecordManage(db,a,action,x){
  }else if(action==='notification_retry'){
   if(!x.id)throw err('Notification id required');op=p(db,"UPDATE notification_jobs SET status='queued',scheduled_at=?,error_message=NULL WHERE id=? AND status='failed' AND COALESCE(error_message,'')<>'Superseded'",now(),q);
  }else throw err('Invalid record action');
- const r=await actorBatch(db,a,[op]);if(!r[1]?.meta?.changes)throw err('Record unavailable or no longer eligible',404);
- await actorBatch(db,a,[audit(db,a,action,q)]);return {id:q};
+ const r=await actorBatch(db,a,[op,p(db,'INSERT INTO staff_audit(actor_id,event_type,target_id) SELECT ?,?,? WHERE changes()>0',a.id,action,q)]);if(!r[1]?.meta?.changes)throw err('Record unavailable or no longer eligible',404);return {id:q};
 }
 async function rpc(db,a,payload){
  const name=payload.name,args=asObj(payload.args),action=args.p_action,x=asObj(args.p_payload);
