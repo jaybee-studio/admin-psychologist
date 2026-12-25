@@ -212,7 +212,8 @@ const settings={
  clients:['id','full_name','phone','email','created_at','updated_at'],
  bookings:['id','client_id','psychologist_id','service_id','start_at','end_at','status','hold_expires_at','source','mode','timezone','location','booking_email','price_snapshot','created_at','updated_at'],
  booking_events:['id','booking_id','actor_id','event_type','description','created_at'],
- notification_jobs:['id','booking_id','recipient','type','status','scheduled_at','sent_at','error_message','created_at']
+ notification_jobs:['id','booking_id','recipient','type','status','scheduled_at','sent_at','error_message','created_at'],
+ website_requests:['id','full_name','phone','email','mode','timezone','location','service_name','requested_start_at','status','assigned_booking_id','created_at','updated_at']
 };
 function scope(table,a){
  const fresh='EXISTS(SELECT 1 FROM profiles me WHERE me.id=? AND me.is_active=1 AND me.role=?)',args=[a.id,a.role];
@@ -240,6 +241,7 @@ function rowShape(table,r){if(!r)throw err('Record not available',404);
 }
 async function query(db,a,payload){
  const table=payload.table;if(typeof table!=='string'||!Object.hasOwn(settings,table))throw err('Unknown table');
+ if(table==='website_requests')admin(a);
  let [where,values]=scope(table,a);
  const filters=payload.filters??[];if(!Array.isArray(filters)||filters.length>25)throw err('Invalid filters');
  for(const f of filters){
@@ -384,6 +386,47 @@ async function workspaceRecordManage(db,a,action,x){
  }else throw err('Invalid record action');
  const r=await actorBatch(db,a,[op,p(db,'INSERT INTO staff_audit(actor_id,event_type,target_id) SELECT ?,?,? WHERE changes()>0',a.id,action,q)]);if(!r[1]?.meta?.changes)throw err('Record unavailable or no longer eligible',404);return {id:q};
 }
+
+// Website requests are distinct from calendar bookings. Only an authenticated
+// administrator with MFA can turn a pending request into an actual appointment.
+async function websiteRequestManage(db,a,action,x){
+ admin(a);
+ if(!['assign','cancel'].includes(action))throw err('Unknown request action');
+ const rid=uuid(x.id);
+ const r=await one(db,'SELECT * FROM website_requests WHERE id=?',rid);
+ if(!r)throw err('Website request not found',404);
+ if(r.status!=='pending')throw err('Website request already decided',409);
+ if(action==='cancel'){
+  const rs=await actorBatch(db,a,[
+   p(db,"UPDATE website_requests SET status='cancelled',updated_at=? WHERE id=? AND status='pending'",now(),rid),
+   p(db,"INSERT INTO staff_audit(actor_id,event_type,target_id) SELECT ?,'website_request_cancelled',? WHERE changes()>0",a.id,rid)
+  ]);
+  if(!rs[1]?.meta?.changes)throw err('Website request changed; reload and retry',409);
+  return {id:rid,status:'cancelled',assigned_booking_id:null};
+ }
+ const q=uuid(x.psychologist_id),sid=uuid(x.service_id);
+ const s=await one(db,'SELECT * FROM services WHERE id=? AND is_active=1',sid);
+ if(!s)throw err('Service unavailable',409);
+ const start=time(x.start_at??r.requested_start_at);future(start);
+ const end=addMinutes(start,s.duration_minutes),st=x.status??'pending';
+ if(!['pending','confirmed'].includes(st))throw err('Invalid booking status');
+ const c=id(),bid=id(),ts=now();
+ // All dependent inserts, request decision and audit happen in one D1 batch.
+ // Each conditional statement checks pending status again under the transaction.
+ // The booking trigger enforces real service assignment, working hours, exceptions
+ // and interval overlap; any conflict rolls back BOTH client and booking inserts.
+ const rs=await actorBatch(db,a,[
+  p(db,"INSERT INTO clients(id,full_name,phone,email) SELECT ?,full_name,phone,email FROM website_requests WHERE id=? AND status='pending'",c,rid),
+  p(db,"INSERT INTO bookings(id,client_id,psychologist_id,service_id,start_at,end_at,status,hold_expires_at,source,mode,timezone,location,booking_email,price_snapshot,updated_by) SELECT ?,?,?,?,?,?,?,?,'website',mode,timezone,location,email,?,? FROM website_requests WHERE id=? AND status='pending' AND EXISTS(SELECT 1 FROM clients WHERE id=?)",bid,c,q,sid,start,end,st,st==='pending'?addMinutes(ts,120):null,s.price,a.id,rid,c),
+  p(db,"UPDATE website_requests SET status='converted',assigned_booking_id=?,updated_at=? WHERE id=? AND status='pending' AND EXISTS(SELECT 1 FROM bookings WHERE id=? AND client_id=?)",bid,ts,rid,bid,c),
+  p(db,"INSERT INTO staff_audit(actor_id,event_type,target_id) SELECT ?,'website_request_assigned',? WHERE changes()>0",a.id,rid),
+  p(db,"INSERT INTO notification_jobs(booking_id,recipient,type) SELECT id,booking_email,'booking_confirmed' FROM bookings WHERE id=? AND status='confirmed' AND booking_email IS NOT NULL",bid)
+ ]);
+ if(!rs[3]?.meta?.changes)throw err('Website request changed; reload and retry',409);
+ const booking=(await query(db,a,{table:'bookings',filters:[{column:'id',op:'eq',value:bid}],single:true})).data;
+ return {id:rid,status:'converted',assigned_booking_id:bid,booking};
+}
+
 async function rpc(db,a,payload){
  const name=payload.name,args=asObj(payload.args),action=args.p_action,x=asObj(args.p_payload);
  switch(name){
@@ -392,6 +435,7 @@ async function rpc(db,a,payload){
   case 'staff_access_list':owner(a);return (await all(db,'SELECT id,email,full_name,role,is_active,created_at FROM profiles WHERE EXISTS(SELECT 1 FROM profiles WHERE id=? AND is_active=1 AND role=\'super_admin\') ORDER BY created_at',a.id)).map(r=>rowShape('profiles',r));
   case 'staff_audit_list':owner(a);return all(db,'SELECT * FROM staff_audit WHERE EXISTS(SELECT 1 FROM profiles WHERE id=? AND is_active=1 AND role=\'super_admin\') ORDER BY created_at DESC LIMIT 500',a.id);
   case 'booking_manage':return bookingManage(db,a,action,x);
+  case 'website_request_manage':return websiteRequestManage(db,a,action,x);
   case 'psychologist_manage':return psychologistManage(db,a,action,x);
   case 'workspace_record_manage':return workspaceRecordManage(db,a,action,x);
   default:throw err('Unknown RPC',404);
@@ -404,23 +448,27 @@ const equalSecret=async(a,b)=>{
 };
 async function intake(db,x){
  const k=str(x.request_key,120,16);if(!/^[\w-]+$/.test(k))throw err('Missing request identity');
- let existing=await one(db,'SELECT id,status,start_at FROM bookings WHERE request_key=?',k);if(existing)return {...existing,duplicate:true};
- const s=x.service_id?await one(db,'SELECT * FROM services WHERE id=? AND is_active=1',uuid(x.service_id)):await one(db,'SELECT * FROM services WHERE name=? AND is_active=1 AND (SELECT COUNT(*) FROM services WHERE name=? AND is_active=1)=1',str(x.service_name,120,1),str(x.service_name,120,1));if(!s)throw err('Service unavailable',409);
- const start=time(x.start_at);future(start);const end=addMinutes(start,s.duration_minutes),ctx=bookingContext(x),n=str(x.full_name,120,1),phone=str(x.phone,40,6);
- const selected=x.psychologist_id?uuid(x.psychologist_id):null;
- const ps=await all(db,'SELECT p.id FROM psychologists p JOIN psychologist_services ps ON ps.psychologist_id=p.id WHERE p.is_available=1 AND ps.service_id=? AND (? IS NULL OR p.id=?) ORDER BY p.id LIMIT 100',s.id,selected,selected);
- for(const q of ps){
-  const c=id(),bid=id();
-  try{
-   await db.batch([p(db,'INSERT INTO clients(id,full_name,phone,email)VALUES(?,?,?,?)',c,n,phone,ctx.booking_email),
-    p(db,'INSERT INTO bookings(id,client_id,psychologist_id,service_id,start_at,end_at,status,hold_expires_at,source,mode,timezone,location,booking_email,price_snapshot,request_key)VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',bid,c,q.id,s.id,start,end,'pending',addMinutes(now(),120),'website',ctx.mode,ctx.timezone,ctx.location,ctx.booking_email,s.price,k)]);
-   return {id:bid,status:'pending',start_at:start,duplicate:false};
-  }catch(e){
-   existing=await one(db,'SELECT id,status,start_at FROM bookings WHERE request_key=?',k);if(existing)return {...existing,duplicate:true};
-   if(!/booking_overlap|outside_working_hours|blocked_time|service_or_psychologist_unavailable/.test(String(e?.message)))throw e;
-  }
- }
- throw err('Requested time unavailable',409)
+ const receipt=(row,duplicate)=>({id:row.id,status:row.status,requested_start_at:row.requested_start_at,start_at:row.requested_start_at,duplicate,appointment_confirmed:false});
+ let existing=await one(db,'SELECT id,status,requested_start_at FROM website_requests WHERE request_key=?',k);
+ if(existing)return receipt(existing,true);
+ // Preserve idempotency for any appointments received by the old direct-intake
+ // endpoint, but never imply that receipt of a new request confirms an appointment.
+ const legacy=await one(db,'SELECT id,start_at FROM bookings WHERE request_key=?',k);
+ if(legacy)return receipt({id:legacy.id,status:'converted',requested_start_at:legacy.start_at},true);
+ let name=typeof x.service_name==='string'?x.service_name:null;
+ if(!name&&x.service_id){const s=await one(db,'SELECT name FROM services WHERE id=?',uuid(x.service_id));name=s?.name??null;}
+ name=str(name,120,1);
+ const start=time(x.start_at??x.requested_start_at);future(start);
+ const ctx=bookingContext(x),n=str(x.full_name,120,1),phone=str(x.phone,40,6),rid=id();
+ // No service, psychologist, working hour or appointment is required to store a
+ // request. Store contact/appointment-request metadata only; ignore extra form data.
+ const results=await db.batch([
+  p(db,"INSERT INTO website_requests(id,request_key,full_name,phone,email,mode,timezone,location,service_name,requested_start_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(request_key) DO NOTHING",rid,k,n,phone,ctx.booking_email,ctx.mode,ctx.timezone,ctx.location,name,start),
+  p(db,"INSERT INTO staff_audit(event_type,target_id) SELECT 'website_request_received',? WHERE changes()>0",rid)
+ ]);
+ existing=await one(db,'SELECT id,status,requested_start_at FROM website_requests WHERE request_key=?',k);
+ if(!existing)throw err('Request receipt unavailable',503);
+ return receipt(existing,!results[0]?.meta?.changes);
 }
 const ORIGIN='https://namuun.site';
 const cors=(response,origin)=>{if(origin!==ORIGIN)return response;const h=new Headers(response.headers);h.set('Access-Control-Allow-Origin',ORIGIN);h.set('Vary','Origin');return new Response(response.body,{status:response.status,headers:h})};
@@ -433,8 +481,9 @@ async function body(request){
  try {const payload=JSON.parse(new TextDecoder().decode(bytes));if(!payload||typeof payload!=='object'||Array.isArray(payload))throw Error();return payload}catch{throw err('Invalid JSON')}
 }
 function sanitizedError(e){
+ if(String(e?.message).includes('website_request_rate_limit'))return {message:'Too many booking requests',status:429};
  if(e.status)return {message:e.message,status:e.status};
- const known=['booking_overlap','outside_working_hours','blocked_time','service_or_psychologist_unavailable','exception_conflicts_with_booking','working_hours_overlap','future_bookings_exist','schedule_conflicts_with_booking','staff_disabled','protected_owner'];
+ const known=['request_already_decided','booking_overlap','outside_working_hours','blocked_time','service_or_psychologist_unavailable','exception_conflicts_with_booking','working_hours_overlap','future_bookings_exist','schedule_conflicts_with_booking','staff_disabled','protected_owner'];
  const msg=known.find(k=>String(e?.message).includes(k));if(msg)return {message:msg,status:msg==='staff_disabled'||msg==='protected_owner'?403:409};
  if(/UNIQUE constraint failed/.test(String(e?.message)))return {message:'Record already exists',status:409};
  return {message:'Database request failed',status:500};
@@ -450,8 +499,9 @@ export default {
   try{
    if(path==='/api/intake'){
     // Service-to-service only. Do not enable this endpoint until Turnstile,
-    // rate-limiting, privacy notice, and service assignments are verified upstream.
+    // rate-limiting and privacy notice are verified upstream, and the owner has confirmed MFA.
     if(origin||!env.DB||!await equalSecret(request.headers.get('Authorization')?.match(/^Bearer (.+)$/i)?.[1],env.BOOKING_INTAKE_SECRET))throw err('Server credentials required',401);
+    if(env.BOOKING_INTAKE_ENABLED!=='true')throw err('Website intake not enabled',503);
     return json({data:await intake(env.DB,await body(request)),error:null});
    }
    const payload=await body(request),name=path==='/api/rpc'?payload.name:null;
@@ -471,5 +521,6 @@ export default {
   }catch(e){const safe=sanitizedError(e);return cors(json({data:null,error:{message:safe.message}},safe.status),origin);}
  }
 };
+
 
 
