@@ -12,6 +12,7 @@ const DEMO_MODE = (window.location.hostname === "jaybee-studio.github.io" && win
 const navigation = [
   { id: "dashboard", label: "Ерөнхий тойм", icon: LayoutDashboard },
   { id: "calendar", label: "Цагийн календарь", icon: CalendarDays },
+  { id: "website_requests", label: "Веб хүсэлтүүд", icon: ClipboardList },
   { id: "bookings", label: "Захиалгууд", icon: ClipboardList },
   { id: "clients", label: "Үйлчлүүлэгчид", icon: Users },
   { id: "psychologists", label: "Сэтгэл зүйчид", icon: UserRound },
@@ -24,6 +25,7 @@ const navigation = [
 const titles = {
   dashboard: ["Ерөнхий тойм", "Өнөөдрийн ажлын явцыг нэг дороос хянах"],
   calendar: ["Цагийн календарь", "Сэтгэл зүйчдийн цагийн хуваарь"],
+  website_requests: ["Веб хүсэлтүүд", "Сайтаас ирсэн баталгаажаагүй хүсэлтийг хянах, хуваарилах"],
   bookings: ["Захиалгууд", "Ирсэн хүсэлтийг хянаж баталгаажуулах"],
   clients: ["Үйлчлүүлэгчид", "Үйлчлүүлэгчийн бүртгэл ба уулзалтын түүх"],
   psychologists: ["Сэтгэл зүйчид", "Багийн гишүүд болон ажлын ачаалал"],
@@ -124,7 +126,7 @@ function Dashboard({ profile, onLogout, client: supabase }) {
     <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
       <div className="side-brand"><div className="brand-mark small"><Flower2 size={21}/></div><div><strong>NAMUUN</strong><span>MANAGEMENT</span></div><button className="mobile-close" onClick={()=>setMobileOpen(false)}><X size={18}/></button></div>
       <div className="workspace-label">WORKSPACE</div>
-      <nav>{navigation.filter(item=>item.id==="access"?(!DEMO_MODE&&profile.role==="super_admin"):profile.role==="psychologist"? !["dashboard","settings","notifications"].includes(item.id):true).map(item=>{const Icon=item.icon;return <button key={item.id} className={`nav-item ${page===item.id?"active":""}`} onClick={()=>{setPage(item.id);setMobileOpen(false);}}><Icon size={18}/><span>{item.label}</span>{item.id==="bookings"&&pendingCount>0&&<b className="nav-count">{pendingCount}</b>}</button>;})}</nav>
+      <nav>{navigation.filter(item=>item.id==="access"?(!DEMO_MODE&&profile.role==="super_admin"):profile.role==="psychologist"? !["dashboard","settings","notifications","website_requests"].includes(item.id):true).map(item=>{const Icon=item.icon;return <button key={item.id} className={`nav-item ${page===item.id?"active":""}`} onClick={()=>{setPage(item.id);setMobileOpen(false);}}><Icon size={18}/><span>{item.label}</span>{item.id==="bookings"&&pendingCount>0&&<b className="nav-count">{pendingCount}</b>}</button>;})}</nav>
       <div className="sidebar-bottom"><div className="help-card"><CircleHelp size={18}/><strong>Тусламж хэрэгтэй юу?</strong><span>Системийн заавар</span></div><button className="nav-item logout" onClick={onLogout}><LogOut size={18}/>Гарах</button></div>
     </aside>
     <main className="main-area">
