@@ -1,8 +1,8 @@
 // Run in Node >=24. Uses SQLite in memory and locally generated RSA fixture.
 // No real D1, Firebase, client data, or network requests.
-import workerEntry,{validateFirebase,certificateSPKI} from './worker.mjs';
+import workerEntry,{validateFirebase,certificateSPKI,totpCode} from './worker.mjs';
 import {readFileSync} from 'node:fs';
-const SCHEMA=readFileSync(new URL('./schema.sql',import.meta.url),'utf8');
+const SCHEMA=readFileSync(new URL('./schema.sql',import.meta.url),'utf8')+readFileSync(new URL('./mfa-app.sql',import.meta.url),'utf8');
 const CERT_URL='https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 const addMinutes=(v,m)=>new Date(+new Date(v)+m*60000).toISOString();
 
@@ -15,12 +15,10 @@ const cert=seq(seq(der(0xa0,der(2,Buffer.from([2]))),der(2,Buffer.from([1])),seq
 const certificate='-----BEGIN CERTIFICATE-----\n'+cert.toString('base64')+'\n-----END CERTIFICATE-----';
 assert.deepEqual(Buffer.from(certificateSPKI(certificate)),spki);
 const fakeFetch=async(u)=>{assert.equal(u,CERT_URL);return new Response(JSON.stringify({test:certificate}),{headers:{'Cache-Control':'max-age=300'}})};
-const n=Math.floor(Date.now()/1000),project='namuun-test',claims={iss:'https://securetoken.google.com/'+project,aud:project,sub:'synthetic-uid',iat:n-1,auth_time:n-10,exp:n+3599,email:'owner@example.invalid',email_verified:true,firebase:{sign_in_provider:'google.com',sign_in_second_factor:'totp'}};
+const n=Math.floor(Date.now()/1000),project='namuun-test',claims={iss:'https://securetoken.google.com/'+project,aud:project,sub:'synthetic-uid',iat:n-1,auth_time:n-10,exp:n+3599,email:'owner@example.invalid',email_verified:true,firebase:{sign_in_provider:'google.com'}};
 const enc=obj=>Buffer.from(JSON.stringify(obj)).toString('base64url');
 function token(c=claims,h={alg:'RS256',kid:'test'}){const t=enc(h)+'.'+enc(c);return t+'.'+sign('RSA-SHA256',Buffer.from(t),privateKey).toString('base64url')}
 assert.equal((await validateFirebase(token(),project,fakeFetch)).email,'owner@example.invalid');
-assert.equal((await validateFirebase(token(),project,fakeFetch)).mfa_verified,true);
-assert.equal((await validateFirebase(token({...claims,firebase:{sign_in_provider:'google.com'}}),project,fakeFetch)).mfa_verified,false);
 for(const bad of [{aud:'different'},{iss:'https://evil.invalid'},{exp:n-20},{iat:n+1000},{email_verified:false},{firebase:{sign_in_provider:'password'}},{sub:''},{auth_time:n+1000}])
  await assert.rejects(validateFirebase(token({...claims,...bad}),project,fakeFetch));
 await assert.rejects(validateFirebase(token(claims,{alg:'none',kid:'test'}),project,fakeFetch));
@@ -33,46 +31,37 @@ const sq=new DatabaseSync(':memory:');sq.exec(SCHEMA);
 class Stmt{constructor(q,args=[]){this.q=q;this.args=args;} bind(...a){return new Stmt(this.q,a)} async first(){return sq.prepare(this.q).get(...this.args)||null} async all(){return {results:sq.prepare(this.q).all(...this.args)}} async run(){return {meta:sq.prepare(this.q).run(...this.args)}}}
 const DB={prepare:q=>new Stmt(q),batch:async stmts=>{sq.exec('BEGIN');try{const r=[];for(const s of stmts)r.push(await s.run());sq.exec('COMMIT');return r}catch(e){sq.exec('ROLLBACK');throw e}}};
 globalThis.fetch=fakeFetch;
-const env={DB,ADMIN_EMAIL:claims.email,FIREBASE_PROJECT_ID:project,BOOKING_INTAKE_SECRET:'test-only-long-synthetic-secret-123456789'};
+const env={DB,ADMIN_EMAIL:claims.email,FIREBASE_PROJECT_ID:project,MFA_MASTER_SECRET:'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',BOOKING_INTAKE_SECRET:'test-only-long-synthetic-secret-123456789'};
 const outsider=token({...claims,email:'unknown@example.invalid',sub:'unknown-uid'});
 const practitioner=token({...claims,email:'psych@example.invalid',sub:'psych-uid'});
 const manager=token({...claims,email:'manager@example.invalid',sub:'manager-uid'});
 const ownerToken=token();
-const owner1FA=token({...claims,firebase:{sign_in_provider:'google.com'}});
-const ownerPhoneMFA=token({...claims,firebase:{sign_in_provider:'google.com',sign_in_second_factor:'phone'}});
-const ownerTamperedMFA=owner1FA.split('.')[0]+'.'+enc(claims)+'.'+owner1FA.split('.')[2];
-const practitioner1FA=token({...claims,email:'psych@example.invalid',sub:'psych-uid',firebase:{sign_in_provider:'google.com'}});
-async function request(path,body,t=ownerToken,origin='https://namuun.site'){const headers={'Content-Type':'application/json'};if(t)headers.Authorization='Bearer '+t;if(origin)headers.Origin=origin;const r=await workerEntry.fetch(new Request('https://namuun.site'+path,{method:'POST',headers,body:JSON.stringify(body)}),env);return {status:r.status,...await r.json()}}
+const sessions=new Map();
+async function request(path,body,t=ownerToken,origin='https://namuun.site'){const headers={'Content-Type':'application/json'};if(t)headers.Authorization='Bearer '+t;if(sessions.has(t))headers['X-Namuun-MFA']=sessions.get(t);if(origin)headers.Origin=origin;const r=await workerEntry.fetch(new Request('https://namuun.site'+path,{method:'POST',headers,body:JSON.stringify(body)}),env);return {status:r.status,...await r.json()}}
 const call=(name,args={},t)=>request('/admin/api/rpc',{name,args},t);
 const act=(name,action,payload,t)=>call(name,{p_action:action,p_payload:payload},t);
 const get=(table,t,fields={})=>request('/admin/api/query',{table,...fields},t);
 function ok(r){assert.equal(r.status,200,JSON.stringify(r));return r.data}
+const base32Decode=s=>{let buf=0,bits=0,arr=[];for(const c of s){buf=(buf<<5)|'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c);bits+=5;if(bits>=8){bits-=8;arr.push((buf>>bits)&255)}}return Uint8Array.from(arr)};
+assert.equal(await totpCode(new TextEncoder().encode('12345678901234567890'),1),'287082');
+async function enroll(t){const c=ok(await call('claim_staff_access',{},t));assert.equal(c.mfa_required,true);assert.equal(c.mfa_enrolled,false);const b=ok(await call('mfa_begin',{},t));assert.equal(b.secret.length,32);assert.equal((await call('mfa_begin',{},t)).status,409);assert.equal(ok(await call('claim_staff_access',{},t)).mfa_pending,true);const raw=base32Decode(b.secret);const code=await totpCode(raw,Math.floor(Date.now()/30000));const verified=ok(await call('mfa_confirm',{p_code:code},t));assert.ok(verified.mfa_token.startsWith('v1.'));sessions.set(t,verified.mfa_token);assert.equal(ok(await call('claim_staff_access',{},t)).mfa_required,false);assert.equal((await call('mfa_verify',{p_code:code},t)).status,403);return {secret:b.secret,raw,code,profile:c};}
 assert.equal((await call('claim_staff_access',{},outsider)).status,403);
 assert.equal((await request('/api/query',{table:'clients'},null)).status,401);
 assert.equal((await request('/api/query',{table:'clients'},ownerToken,'https://evil.invalid')).status,403);
-const enroll=ok(await call('claim_staff_access',{},owner1FA));assert.equal(enroll.role,'super_admin');assert.equal(enroll.mfa_required,true);assert.deepEqual(Object.keys(enroll).sort(),['full_name','id','is_active','mfa_required','role']);
-for(const mfaMissing of [owner1FA,ownerPhoneMFA]){
- assert.equal(ok(await call('claim_staff_access',{},mfaMissing)).mfa_required,true);
- assert.equal((await get('clients',mfaMissing)).status,403);
- assert.equal((await call('staff_access_list',{},mfaMissing)).status,403);
- assert.equal((await call('staff_access_manage',{p_action:'add',p_email:'bad@example.invalid',p_full_name:'Denied',p_role:'admin'},mfaMissing)).status,403);
- assert.equal((await act('workspace_record_manage','service_save',{name:'Denied',duration_minutes:60,price:100},mfaMissing)).status,403);
- assert.equal((await request('/api/intake',{foo:'bar'},mfaMissing,null)).status,401);
-}
-assert.equal((await get('clients',ownerTamperedMFA)).status,401);
-assert.equal(sq.prepare('SELECT COUNT(*) n FROM services').get().n,0);
-assert.equal(sq.prepare('SELECT COUNT(*) n FROM profiles').get().n,1);
-const own=ok(await call('claim_staff_access'));assert.equal(own.role,'super_admin');assert.equal(own.mfa_required,false);
+const first=ok(await call('claim_staff_access'));assert.equal(first.role,'super_admin');assert.equal(first.mfa_required,true);assert.equal((await get('clients')).status,403);assert.equal((await call('staff_access_manage',{p_action:'add',p_email:'denied@example.invalid',p_full_name:'Denied',p_role:'admin'})).status,403);assert.equal(sq.prepare('SELECT count(*) n FROM profiles').get().n,1);
+const ownerFactor=await enroll(ownerToken);const own=ok(await call('claim_staff_access'));assert.equal(own.role,'super_admin');assert.equal(own.mfa_enrolled,true);
+const row=sq.prepare('SELECT * FROM mfa_factors WHERE profile_id=?').get(own.id);assert.ok(!JSON.stringify(row).includes(ownerFactor.secret));assert.equal(row.state,'active');
+const savedSession=sessions.get(ownerToken);sessions.set(ownerToken,savedSession.slice(0,-3)+'abc');assert.equal((await get('bookings')).status,403);sessions.set(ownerToken,savedSession);
+const laterToken=token({...claims,auth_time:n-20});sessions.set(laterToken,savedSession);assert.equal((await get('bookings',laterToken)).status,403);sessions.delete(laterToken);
+const nativeOnly=token({...claims,firebase:{sign_in_provider:'google.com',sign_in_second_factor:'totp'}});assert.equal((await get('bookings',nativeOnly)).status,403);
 ok(await call('staff_access_manage',{p_action:'add',p_email:'psych@example.invalid',p_full_name:'Synthetic Psych',p_role:'psychologist'}));
 ok(await call('staff_access_manage',{p_action:'add',p_email:'manager@example.invalid',p_full_name:'Synthetic Manager',p_role:'admin'}));
-assert.equal(ok(await call('claim_staff_access',{},manager)).role,'admin');
+await enroll(manager);assert.equal(ok(await call('claim_staff_access',{},manager)).role,'admin');
 assert.equal((await call('staff_access_manage',{p_action:'disable',p_email:'psych@example.invalid'},manager)).status,403);
 assert.equal((await call('staff_access_manage',{p_action:'disable',p_email:claims.email})).status,403);
 const pa=ok(await act('psychologist_manage','save',{display_name:'Synthetic Psych',email:'psych@example.invalid'})).id;
 const pb=ok(await act('psychologist_manage','save',{display_name:'Other Psych'})).id;
-assert.equal(ok(await call('claim_staff_access',{},practitioner1FA)).mfa_required,true);
-assert.equal((await get('psychologists',practitioner1FA)).status,403);
-assert.equal(ok(await call('claim_staff_access',{},practitioner)).role,'psychologist');
+await enroll(practitioner);assert.equal(ok(await call('claim_staff_access',{},practitioner)).role,'psychologist');
 assert.equal(ok(await get('psychologists',practitioner)).length,1);
 const service=ok(await act('workspace_record_manage','service_save',{name:'Example',duration_minutes:60,price:100})).id;
 for(const q of [pa,pb]){
@@ -102,5 +91,9 @@ const confirmed=ok(await act('booking_manage','confirm',{id:rec.id}));assert.equ
 assert.ok(ok(await get('notification_jobs',ownerToken)).some(r=>r.type==='booking_confirmed'));
 ok(await call('staff_access_manage',{p_action:'disable',p_email:'psych@example.invalid'}));
 assert.equal((await get('bookings',practitioner)).status,403);
-console.log('D1-compatible API tests passed: TOTP requirement/1FA+phone MFA denials, unchanged claim-only profile, tampered MFA denied, verified login, roles/disable, isolated reads, atomic booking overlap, rejected schedule edits, idempotent intake, confirmation queue, origin and secret denial');
+ok(await call('staff_access_manage',{p_action:'enable',p_email:'psych@example.invalid'}));assert.equal((await get('bookings',practitioner)).status,403);assert.equal(ok(await call('claim_staff_access',{},practitioner)).mfa_required,true);
+ok(await call('staff_access_manage',{p_action:'add',p_email:'rate@example.invalid',p_full_name:'Rate Test',p_role:'admin'}));const rateToken=token({...claims,email:'rate@example.invalid',sub:'rate-uid'});const rateSeed=ok(await call('mfa_begin',{},rateToken));assert.equal(rateSeed.secret.length,32);for(let i=0;i<5;i++)assert.equal((await call('mfa_confirm',{p_code:'wrong'},rateToken)).status,403);assert.equal((await call('mfa_confirm',{p_code:'wrong'},rateToken)).status,429);
+const challenge2=await totpCode(ownerFactor.raw,Math.floor(Date.now()/30000)+1);const renewed=ok(await call('mfa_verify',{p_code:challenge2},ownerToken));assert.equal((await get('bookings')).status,403);sessions.set(ownerToken,renewed.mfa_token);assert.ok(ok(await get('bookings')).length);ok(await call('mfa_logout'));assert.equal((await get('bookings')).status,403);
+console.log('D1-compatible app MFA API tests passed: RFC6238 vector, no secret plaintext, enrollment once, 1FA denial, invalid/tampered/session binding/native fallback denial, replay, rate limit, revoke on staff disable, logout; verified login, roles/disable, isolated reads, atomic booking overlap, rejected schedule edits, idempotent intake, confirmation queue, origin and secret denial');
+
 
