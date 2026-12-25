@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS bookings(
  request_key TEXT UNIQUE,updated_by TEXT REFERENCES profiles(id),
  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
- CHECK(mode<>'online' OR (length(location)>0 AND length(booking_email)>0))
+ CHECK(mode<>'online' OR (coalesce(length(location),0)>0 AND coalesce(length(booking_email),0)>0))
 );
 CREATE INDEX IF NOT EXISTS booking_calendar_idx ON bookings(psychologist_id,start_at,end_at,status);
 CREATE INDEX IF NOT EXISTS booking_client_idx ON bookings(client_id);
@@ -109,6 +109,7 @@ BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS booking_event_insert AFTER INSERT ON bookings BEGIN
  INSERT INTO booking_events(booking_id,actor_id,event_type) VALUES(NEW.id,NEW.updated_by,CASE WHEN NEW.source='website' THEN 'website_requested' ELSE 'created' END);
+ INSERT INTO notification_jobs(booking_id,recipient,type) SELECT NEW.id,NEW.booking_email,'booking_received' WHERE NEW.source='website' AND NEW.booking_email IS NOT NULL;
 END;
 CREATE TRIGGER IF NOT EXISTS booking_event_update AFTER UPDATE OF status,start_at,end_at,psychologist_id,service_id ON bookings
 WHEN OLD.status<>NEW.status OR OLD.start_at<>NEW.start_at OR OLD.end_at<>NEW.end_at OR OLD.psychologist_id<>NEW.psychologist_id OR OLD.service_id<>NEW.service_id
