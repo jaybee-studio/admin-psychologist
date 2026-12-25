@@ -60,6 +60,8 @@ function Dashboard({ profile, onLogout, client: supabase }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [pending, setPending] = useState([]);
+  const [pendingCount,setPendingCount]=useState(0);
+  const [refreshKey,setRefreshKey]=useState(0);
   const [demoBookings, setDemoBookings] = useState(() => DEMO_BOOKINGS.map(b => ({...b})));
   const [loading, setLoading] = useState(true);
   const [dashError,setDashError]=useState("");
@@ -75,6 +77,7 @@ function Dashboard({ profile, onLogout, client: supabase }) {
         setWeekCount(demoBookings.filter(b=>b.status!=="cancelled").length);
         setPsychCount(DEMO_ROWS.psychologists.length);
         setPending(demoBookings.filter(b=>b.status==="pending"));
+        setPendingCount(demoBookings.filter(b=>b.status==="pending").length);
         setLoading(false);
         return;
       }
@@ -84,22 +87,23 @@ function Dashboard({ profile, onLogout, client: supabase }) {
       const start = new Date(d+"T00:00:00+08:00");
       const end = new Date(start.getTime()+86400000);
       const week = new Date(start.getTime()+7*86400000);
-      const [today, allWeek, psychs, waiting] = await Promise.all([
+      const [today, allWeek, psychs, waiting, waitingCount] = await Promise.all([
         supabase.from("bookings").select("id", {count:"exact",head:true}).gte("start_at",start.toISOString()).lt("start_at",end.toISOString()).neq("status","cancelled"),
         supabase.from("bookings").select("id", {count:"exact",head:true}).gte("start_at",start.toISOString()).lt("start_at",week.toISOString()).neq("status","cancelled"),
         supabase.from("psychologists").select("id", {count:"exact",head:true}).eq("is_available",true),
-        supabase.from("bookings").select("id, start_at, status, clients(full_name), services(name), psychologists(display_name)").eq("status","pending").order("created_at",{ascending:false}).limit(5)
+        supabase.from("bookings").select("id, start_at, status, clients(full_name), services(name), psychologists(display_name)").eq("status","pending").order("created_at",{ascending:false}).limit(5),
+        supabase.from("bookings").select("id",{count:"exact",head:true}).eq("status","pending")
       ]);
       if (!alive) return;
-      if([today,allWeek,psychs,waiting].some(r=>r.error)){setDashError("Серверийн мэдээллийг татах боломжгүй байна.");setLoading(false);return;}
+      if([today,allWeek,psychs,waiting,waitingCount].some(r=>r.error)){setDashError("Серверийн мэдээллийг татах боломжгүй байна.");setLoading(false);return;}
       setDashError("");
       setTodayCount(today.count || 0); setWeekCount(allWeek.count || 0);
-      setPsychCount(psychs.count || 0); setPending(waiting.data || []);
+      setPsychCount(psychs.count || 0); setPending(waiting.data || []); setPendingCount(waitingCount.count || 0);
       setLoading(false);
     }
     load();
     return () => { alive = false; };
-  }, [demoBookings]);
+  }, [demoBookings,refreshKey,page]);
 
   const current = titles[page];
   const filteredPending = useMemo(() => pending.filter(b =>
@@ -113,18 +117,18 @@ function Dashboard({ profile, onLogout, client: supabase }) {
     }
     const { error } = await supabase.rpc("booking_manage",{p_action:status==="confirmed"?"confirm":"cancel",p_payload:{id}});
     if(error)setDashError("Захиалгын төлөв өөрчилж чадсангүй.");
-    if (!error) setPending(old=>old.filter(b=>b.id!==id));
+    if (!error) setRefreshKey(v=>v+1);
   }
 
   return <div className="app-shell">
     <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
       <div className="side-brand"><div className="brand-mark small"><Flower2 size={21}/></div><div><strong>NAMUUN</strong><span>MANAGEMENT</span></div><button className="mobile-close" onClick={()=>setMobileOpen(false)}><X size={18}/></button></div>
       <div className="workspace-label">WORKSPACE</div>
-      <nav>{navigation.filter(item=>item.id==="access"?(!DEMO_MODE&&profile.role==="super_admin"):profile.role==="psychologist"? !["dashboard","settings","notifications"].includes(item.id):true).map(item=>{const Icon=item.icon;return <button key={item.id} className={`nav-item ${page===item.id?"active":""}`} onClick={()=>{setPage(item.id);setMobileOpen(false);}}><Icon size={18}/><span>{item.label}</span>{item.id==="bookings"&&pending.length>0&&<b className="nav-count">{pending.length}</b>}</button>;})}</nav>
+      <nav>{navigation.filter(item=>item.id==="access"?(!DEMO_MODE&&profile.role==="super_admin"):profile.role==="psychologist"? !["dashboard","settings","notifications"].includes(item.id):true).map(item=>{const Icon=item.icon;return <button key={item.id} className={`nav-item ${page===item.id?"active":""}`} onClick={()=>{setPage(item.id);setMobileOpen(false);}}><Icon size={18}/><span>{item.label}</span>{item.id==="bookings"&&pendingCount>0&&<b className="nav-count">{pendingCount}</b>}</button>;})}</nav>
       <div className="sidebar-bottom"><div className="help-card"><CircleHelp size={18}/><strong>Тусламж хэрэгтэй юу?</strong><span>Системийн заавар</span></div><button className="nav-item logout" onClick={onLogout}><LogOut size={18}/>Гарах</button></div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><button className="mobile-menu" onClick={()=>setMobileOpen(true)}><Menu size={21}/></button><div className="crumb">Namuun <span>/</span> {current[0]}</div><div className="top-actions"><button className="icon-btn" aria-label="Мэдэгдэл"><Bell size={18}/>{pending.length>0&&<i/>}</button><div className="user-chip"><div className="avatar">N</div><div><strong>{profile.full_name || "Namuun"}</strong><span>{DEMO_MODE ? "ДЕМО · Жишээ өгөгдөл" : "Administrator"}</span></div><ChevronDown size={15}/></div></div></header>
+      <header className="topbar"><button className="mobile-menu" onClick={()=>setMobileOpen(true)}><Menu size={21}/></button><div className="crumb">Namuun <span>/</span> {current[0]}</div><div className="top-actions"><button className="icon-btn" aria-label="Мэдэгдэл"><Bell size={18}/>{pendingCount>0&&<i/>}</button><div className="user-chip"><div className="avatar">N</div><div><strong>{profile.full_name || "Namuun"}</strong><span>{DEMO_MODE ? "ДЕМО · Жишээ өгөгдөл" : "Administrator"}</span></div><ChevronDown size={15}/></div></div></header>
       <div className="page-content">{dashError&&<div className="error-box" role="alert">{dashError}</div>}
         {DEMO_MODE && <div className="secure-note" role="status"><ShieldCheck size={15}/> ДЕМО: зөвхөн зохиомол жишээ мэдээлэл. Бодит бүртгэл хадгалахгүй.</div>}
         <div className="page-heading"><div><span className="eyebrow">OVERVIEW</span><h1>{current[0]}</h1><p>{current[1]}</p></div>{page==="bookings"&&profile.role!=="psychologist"&&<button className="primary-btn" onClick={()=>setPage("calendar")}><Plus size={17}/> Цаг төлөвлөх</button>}</div>
@@ -134,11 +138,11 @@ function Dashboard({ profile, onLogout, client: supabase }) {
             <Stat icon={CalendarDays} label="Өнөөдрийн захиалга" value={loading?"—":todayCount} note="Өнөөдөр товлогдсон" />
             <Stat icon={Clock3} label="Энэ долоо хоног" value={loading?"—":weekCount} note="Ирэх 7 хоногийн уулзалт" />
             <Stat icon={Users} label="Идэвхтэй сэтгэл зүйч" value={loading?"—":psychCount} note="Ажиллах боломжтой" />
-            <Stat icon={ClipboardList} label="Хүлээгдэж буй хүсэлт" value={loading?"—":pending.length} note="Админы шийдвэр хүлээж байна" />
+            <Stat icon={ClipboardList} label="Хүлээгдэж буй хүсэлт" value={loading?"—":pendingCount} note="Админы шийдвэр хүлээж байна" />
           </div>
           <section className="content-card">
             <div className="card-heading"><div><h3>Шинэ захиалгын хүсэлтүүд</h3><p>Баталгаажуулах шаардлагатай хүсэлтүүд</p></div><button className="text-btn" onClick={()=>setPage("bookings")}>Бүгдийг харах <ArrowUpRight size={15}/></button></div>
-            <div className="table-tools"><div className="search-box"><Search size={16}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Нэр, үйлчилгээ хайх..."/></div><span className="muted small-text">{pending.length} хүсэлт</span></div>
+            <div className="table-tools"><div className="search-box"><Search size={16}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Нэр, үйлчилгээ хайх..."/></div><span className="muted small-text">{pendingCount} хүсэлт · сүүлийн 5</span></div>
             {filteredPending.length ? <div className="table-wrap"><table><thead><tr><th>ҮЙЛЧЛҮҮЛЭГЧ</th><th>ҮЙЛЧИЛГЭЭ</th><th>СЭТГЭЛ ЗҮЙЧ</th><th>ОГНОО</th><th>ҮЙЛДЭЛ</th></tr></thead><tbody>{filteredPending.map(b=><tr key={b.id}><td><strong>{b.clients?.full_name || "—"}</strong><span className="cell-sub">Шинэ хүсэлт</span></td><td>{b.services?.name || "—"}</td><td>{b.psychologists?.display_name || "Автоматаар хуваарилсан"}</td><td>{new Date(b.start_at).toLocaleString("mn-MN",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</td><td><div className="row-actions"><button className="approve-btn" onClick={()=>updateBooking(b.id,"confirmed")}><Check size={14}/> Батлах</button><button className="reject-btn" onClick={()=>updateBooking(b.id,"cancelled")} aria-label="Цуцлах"><X size={15}/></button></div></td></tr>)}</tbody></table></div> : <div className="empty-state"><div><Check size={22}/></div><strong>{loading?"Мэдээлэл ачаалж байна...":"Одоогоор шинэ хүсэлт алга"}</strong><span>Шинэ захиалга ирэхэд энд харагдана.</span></div>}
           </section>
         </> : page==="access" ? <StaffAccess client={supabase}/> : <WorkspacePage page={page} title={current[0]} subtitle={current[1]} demo={DEMO_MODE} supabase={supabase} profile={profile} demoBookings={demoBookings} setDemoBookings={setDemoBookings} /> }
@@ -156,6 +160,6 @@ function Stat({icon:Icon,label,value,note}) {
 export default function App(){
  const [session,setSession]=useState(null);
  async function logout(){try{await session?.logout?.();}finally{setSession(null);}}
- useEffect(()=>{if(!session?.client)return;let active=true;const check=async()=>{const r=await session.client.rpc("claim_staff_access");if(active&&(r.error||!r.data?.is_active||r.data.role!==session.profile.role)){try{await session.logout?.();}finally{if(active)setSession(null);}}};const id=setInterval(check,60000);const visible=()=>{if(!document.hidden)check();};document.addEventListener("visibilitychange",visible);return()=>{active=false;clearInterval(id);document.removeEventListener("visibilitychange",visible);};},[session]);
+ useEffect(()=>{if(!session?.client)return;let active=true;const check=async()=>{const r=await session.client.rpc("claim_staff_access");if(active&&(r.error||!r.data?.is_active||r.data.role!==session.profile.role||r.data.mfa_required!==false)){try{await session.logout?.();}finally{if(active)setSession(null);}}};const id=setInterval(check,60000);const expires=Date.parse(session.expiresAt||"");const timeout=Number.isFinite(expires)?setTimeout(()=>{if(active){Promise.resolve(session.logout?.()).finally(()=>{if(active)setSession(null);});}},Math.max(0,expires-Date.now())):null;const visible=()=>{if(!document.hidden)check();};document.addEventListener("visibilitychange",visible);return()=>{active=false;clearInterval(id);if(timeout)clearTimeout(timeout);document.removeEventListener("visibilitychange",visible);};},[session]);
  return session?<Dashboard profile={session.profile} client={session.client} onLogout={logout}/>:DEMO_MODE?<Login onLogin={setSession}/>:<SecureLogin onLogin={setSession}/>;
 }
