@@ -58,13 +58,16 @@ export async function validateFirebase(token,projectId,fetcher=fetch){
   if(!pem)throw err('Invalid Google signing key',401);
   const key=await crypto.subtle.importKey('spki',certificateSPKI(pem),{name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'},false,['verify']);
   if(!await crypto.subtle.verify('RSASSA-PKCS1-v1_5',key,b64(parts[2]),new TextEncoder().encode(parts[0]+'.'+parts[1])))throw err('Invalid ID token signature',401);
-  return {email:email(c.email),sub:c.sub};
+  // The reserved, Google-signed Firebase claim records the factor actually used
+  // during this sign-in. Enrollment alone, user metadata and phone MFA do not qualify.
+  return {email:email(c.email),sub:c.sub,mfa_verified:c.firebase?.sign_in_second_factor==='totp'};
  }catch(e){if(e.status)throw e;throw err('Google login required',401)}
 }
-async function actor(request,env){
+async function actor(request,env,identityOnly=false){
  const projectId=config(env),db=env.DB;
  const token=request.headers.get('Authorization')?.match(/^Bearer ([\w.-]+)$/i)?.[1];
  const a=await validateFirebase(token,projectId);
+ if(!a.mfa_verified&&!identityOnly)throw err('TOTP MFA required',403);
  // Bootstrap is permitted ONLY for the one exact environment-specified email,
  // and only after verified human Google authentication. The DB prevents a second owner.
  if(a.email===email(env.ADMIN_EMAIL)){
@@ -77,8 +80,8 @@ async function actor(request,env){
   profile=await one(db,'SELECT id,email,full_name,role,is_active,access_subject FROM profiles WHERE id=?',profile.id);
   if(!profile||!profile.is_active||profile.access_subject!==a.sub)throw err('Staff access not authorized',403);
  }
- if(profile.role==='psychologist')await p(db,'UPDATE psychologists SET profile_id=? WHERE email=? COLLATE NOCASE AND profile_id IS NULL',profile.id,profile.email).run();
- return profile;
+ if(a.mfa_verified&&profile.role==='psychologist')await p(db,'UPDATE psychologists SET profile_id=? WHERE email=? COLLATE NOCASE AND profile_id IS NULL',profile.id,profile.email).run();
+ return {...profile,mfa_verified:a.mfa_verified};
 }
 async function assigned(db,a,q){if(isAdmin(a))return;if(!await one(db,'SELECT 1 FROM psychologists WHERE id=? AND profile_id=?',q,a.id))throw err('Not assigned',403)}
 async function actorBatch(db,a,ops,guardQ=null){
@@ -272,7 +275,7 @@ async function workspaceRecordManage(db,a,action,x){
 async function rpc(db,a,payload){
  const name=payload.name,args=asObj(payload.args),action=args.p_action,x=asObj(args.p_payload);
  switch(name){
-  case 'claim_staff_access':return {id:a.id,full_name:a.full_name,role:a.role,is_active:!!a.is_active};
+  case 'claim_staff_access':return {id:a.id,full_name:a.full_name,role:a.role,is_active:!!a.is_active,mfa_required:!a.mfa_verified};
   case 'staff_access_manage':return staffAccessManage(db,a,args);
   case 'staff_access_list':owner(a);return (await all(db,'SELECT id,email,full_name,role,is_active,created_at FROM profiles WHERE EXISTS(SELECT 1 FROM profiles WHERE id=? AND is_active=1 AND role=\'super_admin\') ORDER BY created_at',a.id)).map(r=>rowShape('profiles',r));
   case 'staff_audit_list':owner(a);return all(db,'SELECT * FROM staff_audit WHERE EXISTS(SELECT 1 FROM profiles WHERE id=? AND is_active=1 AND role=\'super_admin\') ORDER BY created_at DESC LIMIT 500',a.id);
@@ -339,8 +342,13 @@ export default {
     if(origin||!env.DB||!await equalSecret(request.headers.get('Authorization')?.match(/^Bearer (.+)$/i)?.[1],env.BOOKING_INTAKE_SECRET))throw err('Server credentials required',401);
     return json({data:await intake(env.DB,await body(request)),error:null});
    }
-   const a=await actor(request,env),payload=await body(request);
-   // Expiry maintenance runs only after a verified active staff login.
+   const payload=await body(request);
+   const identityOnly=path==='/api/rpc'&&payload.name==='claim_staff_access';
+   const a=await actor(request,env,identityOnly);
+   // A verified, allowlisted Google identity may learn only its own profile and
+   // whether a TOTP challenge is required. No other reads, writes or maintenance.
+   if(identityOnly)return cors(json({data:await rpc(env.DB,a,payload),error:null}),origin);
+   // Expiry maintenance runs only after a verified active staff TOTP login.
    await p(env.DB,"UPDATE bookings SET status='expired',updated_by=NULL,updated_at=? WHERE status='pending' AND hold_expires_at<=?",now(),now()).run();
    const result=path==='/api/query'?await query(env.DB,a,payload):{data:await rpc(env.DB,a,payload),error:null};
    return cors(json(result),origin);
