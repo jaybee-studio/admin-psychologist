@@ -45,7 +45,139 @@ function availableSlots(data,day,filterPsych){const out=[]; for(const p of data.
 function uiError(e){const t=e?.message||String(e||"");if(/overlap|conflict|давхард/i.test(t))return "Сонгосон цагтай давхцаж байна.";if(/outside|working|available|exception|blocked/i.test(t))return "Сонгосон цаг ажиллах боломжтой хуваарьт багтахгүй байна.";if(/permission|auth|MFA|authorization/i.test(t))return "Үйлдэл хийх эрх эсвэл баталгаажуулалт шаардлагатай.";return "Үйлдэл амжилтгүй. Мэдээллээ шалгаад дахин оролдоно уу.";}
 const typeLabel={booking_received:"Шинэ захиалга",booking_confirmed:"Захиалга баталгаажсан",booking_cancelled:"Цуцалсан захиалга",appointment_reminder:"Уулзалтын сануулга"};
 
-export function WorkspacePage({page,title,subtitle,demo=false,supabase,profile,demoBookings=[],setDemoBookings}) {
+
+const requestStatus={pending:"Хүлээгдэж буй",converted:"Цагт хуваарилсан",cancelled:"Цуцалсан"};
+const requestStatusClass={pending:"ws-pending",converted:"ws-confirmed",cancelled:"ws-cancelled"};
+const requestedTime = r => {try{return dateKey(r.requested_start_at)+" · "+timeKey(r.requested_start_at);}catch{return "Огноог шалгах шаардлагатай";}};
+function localRequestTime(r){if(r.mode!=="online"||!r.timezone)return "—";try{return new Intl.DateTimeFormat("mn-MN",{timeZone:r.timezone,dateStyle:"medium",timeStyle:"short"}).format(new Date(r.requested_start_at));}catch{return "Цагийн бүсийг шалгана уу";}}
+const requestMode=r=>r.mode==="online"?"Онлайн":"Биечлэн";
+function demoBusinessDay(){let d=addDays(today(),1);while([0,6].includes(weekday(d)))d=addDays(d,1);return d;}
+let demoWebsiteRequests=[
+  {id:"demo-wr1",full_name:"Демо хүсэлт 01",phone:"Демо утас",email:"sample@example.invalid",mode:"online",timezone:"Asia/Manila",location:"Демо хот",service_name:demoServices[0].name,requested_start_at:localISO(demoBusinessDay(),"10:00"),status:"pending",created_at:new Date().toISOString()},
+  {id:"demo-wr2",full_name:"Демо хүсэлт 02",phone:"Демо утас",email:"",mode:"onsite",timezone:zone,location:"",service_name:demoServices[1].name,requested_start_at:localISO(demoBusinessDay(),"14:00"),status:"pending",created_at:new Date().toISOString()}
+];
+const sameService=(a,b)=>String(a||"").normalize("NFKC").trim().toLowerCase()===String(b||"").normalize("NFKC").trim().toLowerCase();
+const validRequestDate=(date,time)=>{try{return dateKey(localISO(date,time))===date&&timeKey(localISO(date,time))===time;}catch{return false;}};
+function requestPsychs(data,serviceId){return data.psychologists.filter(p=>p.is_available&&data.psychologist_services.some(x=>x.psychologist_id===p.id&&x.service_id===serviceId));}
+function requestInput(row,data){
+  const s=data.services.find(x=>x.is_active&&sameService(x.name,row.service_name));
+  let date=today(),time="09:00";try{date=dateKey(row.requested_start_at);time=timeKey(row.requested_start_at);}catch{}
+  const psych=s?requestPsychs(data,s.id)[0]:null;
+  return {service_id:s?.id||"",psychologist_id:psych?.id||"",date,time,status:"pending"};
+}
+function assignedRequestBooking(row,form,data){
+  const service=data.services.find(s=>s.id===form.service_id&&s.is_active);
+  const psych=requestPsychs(data,form.service_id).find(p=>p.id===form.psychologist_id);
+  if(!service||!psych)throw Error("not available");
+  if(!validRequestDate(form.date,form.time))throw Error("invalid time");
+  const start=localISO(form.date,form.time),duration=Number(service.duration_minutes),end=new Date(Date.parse(start)+duration*60000).toISOString();
+  if(!Number.isFinite(duration)||duration<=0||dateKey(start)!==dateKey(end))throw Error("outside working hours");
+  const supported=data.working_hours.some(h=>h.psychologist_id===psych.id&&h.weekday===weekday(form.date)&&h.is_active&&form.time>=h.start_time.slice(0,5)&&timeKey(end)<=h.end_time.slice(0,5));
+  if(!supported)throw Error("working hours");
+  if(data.availability_exceptions.some(x=>x.psychologist_id===psych.id&&overlap(x.start_at,x.end_at,start,end)))throw Error("blocked time");
+  if(data.bookings.some(x=>x.psychologist_id===psych.id&&openStatus(x.status)&&overlap(x.start_at,x.end_at,start,end)))throw Error("overlap");
+  const client={id:id(),full_name:row.full_name,phone:row.phone,email:row.email||"",created_at:new Date().toISOString()};
+  return {id:id(),client_id:client.id,clients:client,psychologist_id:psych.id,psychologists:psych,service_id:service.id,services:service,start_at:start,end_at:end,status:form.status,mode:row.mode,timezone:row.timezone||zone,location:row.location||"",source:"website",website_request_id:row.id};
+}
+function WebsiteRequestsPage({title,subtitle,demo=false,supabase,profile,demoBookings=[],setDemoBookings}){
+  const canAdmin=demo||["super_admin","admin"].includes(profile?.role);
+  const [data,setData]=useState(()=>({requests:[],psychologists:[],services:[],psychologist_services:[],working_hours:[],availability_exceptions:[],bookings:[]}));
+  const [loading,setLoading]=useState(true),[error,setError]=useState(""),[notice,setNotice]=useState(""),[refresh,setRefresh]=useState(0);
+  const [query,setQuery]=useState(""),[filter,setFilter]=useState("pending"),[selected,setSelected]=useState(null),[dialog,setDialog]=useState(""),[form,setForm]=useState({}),[formError,setFormError]=useState(""),[busy,setBusy]=useState(false);
+  const busyRef=useRef(false),mounted=useRef(false);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+  useEffect(()=>{
+    let active=true;setLoading(true);setError("");
+    if(!canAdmin){setLoading(false);setError("Веб хүсэлтийг зөвхөн эрхтэй админ хянана.");return;}
+    if(demo){
+      const bookings=demoBookings.map((b,i)=>({...b,psychologist_id:b.psychologist_id||demoStaff.find(p=>p.display_name===psychName(b))?.id||"demo-p"+(i%2+1),end_at:b.end_at||new Date(new Date(b.start_at).getTime()+60*60000).toISOString()}));
+      setData({requests:[...demoWebsiteRequests],psychologists:demoState.psychologists,services:demoState.services,psychologist_services:demoState.psychologist_services,working_hours:demoState.working_hours,availability_exceptions:demoState.availability_exceptions,bookings});
+      setLoading(false);return;
+    }
+    if(!supabase){setError("Хамгаалалттай өгөгдлийн сан холбогдоогүй.");setLoading(false);return;}
+    async function load(){
+      try{
+        // Request-only fields. Do not fetch any private journaling or mental-health assessment data.
+        const [req,p,s,ps]=await Promise.all([
+          supabase.from("website_requests").select("id,full_name,phone,email,mode,timezone,location,service_name,requested_start_at,status,assigned_booking_id,created_at,updated_at").order("created_at",{ascending:false}).limit(200),
+          supabase.from("psychologists").select("id,display_name,is_available").limit(1000),
+          supabase.from("services").select("id,name,duration_minutes,is_active").limit(1000),
+          supabase.from("psychologist_services").select("psychologist_id,service_id").limit(1000)
+        ]);
+        if([req,p,s,ps].some(x=>x.error))throw Error("query");
+        if(active){setData({requests:req.data||[],psychologists:p.data||[],services:s.data||[],psychologist_services:ps.data||[],working_hours:[],availability_exceptions:[],bookings:[]});}
+      }catch{if(active){setData({requests:[],psychologists:[],services:[],psychologist_services:[],working_hours:[],availability_exceptions:[],bookings:[]});setError("Веб хүсэлт болон цагийн тохиргоог татаж чадсангүй. Эрх, серверийн төлвийг шалгана уу.");}}
+      finally{if(active)setLoading(false);}
+    }
+    load();return()=>{active=false;};
+  },[canAdmin,demo,demoBookings,refresh,supabase]);
+  const rows=data.requests.filter(r=>(filter==="all"||r.status===filter)&&(!query||[r.full_name,r.phone,r.service_name,r.email].join(" ").toLowerCase().includes(query.toLowerCase())));
+  const count=s=>data.requests.filter(r=>r.status===s).length;
+  const close=()=>{if(!busyRef.current){setDialog("");setSelected(null);setForm({});setFormError("");}};
+  const open=(r,type)=>{setSelected(r);setDialog(type);setFormError("");if(type==="assign")setForm(requestInput(r,data));else setForm({});};
+  const switchService=service_id=>setForm(f=>({...f,service_id,psychologist_id:requestPsychs(data,service_id).some(p=>p.id===f.psychologist_id)?f.psychologist_id:requestPsychs(data,service_id)[0]?.id||""}));
+  async function action(e,act){
+    e.preventDefault();if(!canAdmin||busyRef.current||!selected||selected.status!=="pending")return;
+    const requestId=selected.id;
+    if(act==="assign"&&(!form.service_id||!form.psychologist_id||!["pending","confirmed"].includes(form.status)||!validRequestDate(form.date,form.time))){
+      setFormError("Үйлчилгээ, мэргэжилтэн, өдөр, цаг болон төлвөө зөв сонгоно уу.");return;
+    }
+    if(act==="assign"&&!requestPsychs(data,form.service_id).some(p=>p.id===form.psychologist_id)){setFormError("Сонгосон үйлчилгээг хийдэг идэвхтэй сэтгэл зүйч байхгүй.");return;}
+    busyRef.current=true;setBusy(true);setFormError("");setNotice("");
+    try{
+      if(demo){
+        if(!demoWebsiteRequests.some(r=>r.id===requestId&&r.status==="pending"))throw Error("changed");
+        if(act==="assign"){
+          const booking=assignedRequestBooking(selected,form,data);
+          if(!setDemoBookings)throw Error("demo unavailable");
+          demoState.clients=[...demoState.clients,booking.clients];
+          setDemoBookings(data.bookings.concat(booking));
+          demoWebsiteRequests=demoWebsiteRequests.map(r=>r.id===requestId?{...r,status:"converted",assigned_booking_id:booking.id,updated_at:new Date().toISOString()}:r);
+        }else demoWebsiteRequests=demoWebsiteRequests.map(r=>r.id===requestId?{...r,status:"cancelled",updated_at:new Date().toISOString()}:r);
+      }else{
+        if(!supabase)throw Error("authorization");
+        const p_payload=act==="assign"?{id:requestId,psychologist_id:form.psychologist_id,service_id:form.service_id,start_at:localISO(form.date,form.time),status:form.status}:{id:requestId};
+        const result=await supabase.rpc("website_request_manage",{p_action:act,p_payload});
+        const row=Array.isArray(result.data)?result.data[0]:result.data;
+        if(result.error)throw result.error;
+        if(row?.id!==requestId||row.status!==(act==="assign"?"converted":"cancelled")||act==="assign"&&!row.assigned_booking_id)throw Error("operation not verified");
+      }
+      if(mounted.current){setDialog("");setSelected(null);setForm({});setNotice((demo?"ДЕМО · ":"")+(act==="assign"?"Хүсэлтийг календарийн захиалгад шилжүүллээ.":"Хүсэлтийг цуцаллаа."));setRefresh(x=>x+1);}
+    }catch(e){if(mounted.current)setFormError(uiError(e));}finally{busyRef.current=false;if(mounted.current)setBusy(false);}
+  }
+  const statusBadge=r=><span className={"ws-badge "+(requestStatusClass[r.status]||"")}>{requestStatus[r.status]||"Тодорхойгүй"}</span>;
+  const detail=selected&&<div className="ws-detail" style={{padding:0}}>
+    <div><strong>{selected.full_name}</strong> · {statusBadge(selected)}</div>
+    <dl><dt>Утас</dt><dd>{selected.phone||"—"}</dd><dt>Имэйл</dt><dd>{selected.email||"—"}</dd><dt>Хүссэн үйлчилгээ</dt><dd>{selected.service_name||"—"}</dd><dt>Хэлбэр</dt><dd>{requestMode(selected)}</dd><dt>Хүссэн цаг (УБ)</dt><dd>{requestedTime(selected)}</dd>{selected.mode==="online"&&<><dt>Улс / хот</dt><dd>{selected.location||"—"}</dd><dt>Цагийн бүс</dt><dd>{selected.timezone||"—"}</dd><dt>Үйлчлүүлэгчийн цаг</dt><dd>{localRequestTime(selected)}</dd></>}</dl>
+  </div>;
+  return <section className="ws-shell"><div className="ws-panel ws-heading"><div><span className="ws-eyebrow">NAMUUN · ВЕБ ХҮСЭЛТ {demo?"· ДЕМО":""}</span><h3>{title||"Вебээс ирсэн хүсэлт"}</h3><p>{subtitle||"Зөвлөлгөөний хүсэлтийг шалгаж, сул цагт хуваарилах"}</p></div><Btn onClick={()=>setRefresh(x=>x+1)} disabled={loading}><RefreshCw size={16}/>Сэргээх</Btn></div>
+    {canAdmin&&<><div className="ws-panel" style={{paddingTop:15}}><div className="ws-metrics">{[["pending","Хүлээгдэж буй"],["converted","Цагт шилжсэн"],["cancelled","Цуцалсан"]].map(([s,l])=><div key={s}><span>{l}</span><strong>{loading?"—":count(s)}</strong></div>)}</div><p className="ws-footnote">Вебийн хүсэлт нь цаг баталгаажсан гэсэн үг биш. Сэтгэл зүйч, үйлчилгээ, хуваарийг сонгож баталгаажуулна. {demo?"Демо өгөгдөл ашиглаж байна.":""}</p></div>
+    <div className="ws-panel"><div className="ws-filters"><label className="ws-search"><Search size={16}/><input placeholder="Нэр, утас, үйлчилгээ хайх..." value={query} onChange={e=>setQuery(e.target.value)}/></label><select aria-label="Веб хүсэлтийн төлөв" value={filter} onChange={e=>setFilter(e.target.value)}><option value="pending">Хүлээгдэж буй</option><option value="converted">Цагт шилжсэн</option><option value="cancelled">Цуцалсан</option><option value="all">Бүгд</option></select></div>
+      {notice&&<div className="ws-notice" role="status">{notice}</div>}{error&&<div className="ws-error" role="alert"><AlertCircle size={16}/>{error}</div>}
+      {loading?<div className="ws-empty"><Clock size={25}/>Мэдээлэл ачаалж байна...</div>:!error&&<><div className="ws-subheading"><strong>{rows.length} хүсэлт</strong>{data.requests.length>=200&&<span>Сүүлийн 200 хүсэлт</span>}</div><Table headers={["Үйлчлүүлэгч","Үйлчилгээ","Хэлбэр","Хүссэн цаг (УБ)","Төлөв","Үйлдэл"]} empty="Одоогоор веб хүсэлт алга" rows={rows.map(r=>({key:r.id,cells:[<button className="ws-link" onClick={()=>open(r,"detail")}>{r.full_name}</button>,r.service_name,requestMode(r),requestedTime(r),statusBadge(r),<div className="ws-actions"><Btn onClick={()=>open(r,"detail")}>Харах</Btn>{r.status==="pending"&&<><Btn kind="soft" onClick={()=>open(r,"assign")}>Цаг оноох</Btn><Btn kind="danger" onClick={()=>open(r,"cancel")}>Цуцлах</Btn></>}</div>]}))}/></>}
+    </div></>}
+    {!canAdmin&&<div className="ws-error" role="alert">Веб хүсэлтийн хэсгийг зөвхөн эрхтэй админ үзнэ.</div>}
+    {dialog&&selected&&canAdmin&&<Dialog title={dialog==="assign"?"Веб хүсэлтийг цагт хуваарилах":dialog==="cancel"?"Хүсэлт цуцлах":"Веб хүсэлтийн дэлгэрэнгүй"} onClose={close}>
+      {dialog==="detail"?<div className="ws-form">{detail}{selected.status==="converted"&&<p className="ws-notice">Календарийн захиалга үүссэн. «Цагийн календарь» хэсгээс харна уу.</p>}{selected.status==="pending"&&<div className="ws-form-actions"><Btn kind="primary" onClick={()=>open(selected,"assign")}>Цаг оноох</Btn><Btn kind="danger" onClick={()=>open(selected,"cancel")}>Цуцлах</Btn></div>}</div>:
+      <form className="ws-form" onSubmit={e=>action(e,dialog)}>{detail}
+        {dialog==="assign"?<>
+          <Field label="Тохирох үйлчилгээ"><select required value={form.service_id||""} onChange={e=>switchService(e.target.value)}><option value="">Үйлчилгээ сонгох</option>{data.services.filter(s=>s.is_active).map(s=><option key={s.id} value={s.id}>{s.name} · {s.duration_minutes} мин</option>)}</select></Field>
+          {form.service_id&&<Field label="Тухайн үйлчилгээг хийдэг сэтгэл зүйч"><select required value={form.psychologist_id||""} onChange={e=>setForm(f=>({...f,psychologist_id:e.target.value}))}><option value="">Сэтгэл зүйч сонгох</option>{requestPsychs(data,form.service_id).map(p=><option key={p.id} value={p.id}>{p.display_name}</option>)}</select></Field>}
+          {form.service_id&&!requestPsychs(data,form.service_id).length&&<div className="ws-error" role="alert">Энэ үйлчилгээг хийх идэвхтэй мэргэжилтэн алга. «Сэтгэл зүйчид» хэсэгт үйлчилгээг эхэлж онооно уу.</div>}
+          <div className="ws-form-grid"><Field label="Огноо (УБ)"><input required type="date" value={form.date||""} onChange={e=>setForm(f=>({...f,date:e.target.value}))}/></Field><Field label="Эхлэх цаг (УБ)"><input required type="time" value={form.time||""} onChange={e=>setForm(f=>({...f,time:e.target.value}))}/></Field></div>
+          {selected.mode==="online"&&validRequestDate(form.date,form.time)&&<div className="ws-footnote">Үйлчлүүлэгчийн орон нутгийн цаг: {localRequestTime({...selected,requested_start_at:localISO(form.date,form.time)})}</div>}
+          <Field label="Захиалгын төлөв"><select required value={form.status||"pending"} onChange={e=>setForm(f=>({...f,status:e.target.value}))}><option value="pending">Хүлээгдэж буй · 2 цагийн түр барилт</option><option value="confirmed">Баталгаажсан · үйлчлүүлэгчтэй тохирсон</option></select></Field>
+          <p className="ws-footnote">Сул цаг, ажлын хуваарь, давхардал болон үйлчилгээний тохиргоог сервер шалгаж байж захиалга үүсгэнэ. Цаг өөрчлөх бол үйлчлүүлэгчтэй тохиролцоно уу. Веб хүсэлт өөрөө баталгаажсан захиалга биш.</p>
+        </>:<p>Энэ веб хүсэлтийг цуцлах уу? Цагийн захиалгад шилжүүлэхгүй.</p>}
+        {formError&&<div className="ws-error" role="alert">{formError}</div>}
+        <div className="ws-form-actions"><Btn disabled={busy} onClick={close}>Буцах</Btn><button type="submit" className={"ws-btn "+(dialog==="cancel"?"danger":"primary")} disabled={busy||(dialog==="assign"&&(!form.service_id||!form.psychologist_id))}>{busy?"Шалгаж байна...":dialog==="assign"?"Захиалга үүсгэх":"Хүсэлт цуцлах"}</button></div>
+      </form>}
+    </Dialog>}
+  </section>;
+}
+export function WorkspacePage(props){return props.page==="website_requests"?<WebsiteRequestsPage {...props}/>:<CoreWorkspacePage {...props}/>;}
+
+function CoreWorkspacePage({page,title,subtitle,demo=false,supabase,profile,demoBookings=[],setDemoBookings}) {
   const [data,setData]=useState(emptyData),[refresh,setRefresh]=useState(0),[error,setError]=useState(""),[notice,setNotice]=useState(""),[loading,setLoading]=useState(true),[busy,setBusy]=useState(false);
   const [query,setQuery]=useState(""),[filterPsych,setFilterPsych]=useState("all"),[filterStatus,setFilterStatus]=useState("all"),[date,setDate]=useState(today),[view,setView]=useState("week");
   const [from,setFrom]=useState(()=>today().slice(0,7)+"-01"),[until,setUntil]=useState(today);
