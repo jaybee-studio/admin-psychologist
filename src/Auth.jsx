@@ -1,3 +1,4 @@
+import brandMark from './assets/sonsogch-mark.png';
 import {useEffect,useRef,useState} from 'react';
 import {Flower2,ShieldCheck,ArrowUpRight} from 'lucide-react';
 import config from './firebase-config.json';
@@ -90,11 +91,11 @@ export function SecureLogin({onLogin}){
   try{const {sdk,auth}=await authModules();const p=new sdk.GoogleAuthProvider();p.setCustomParameters({prompt:'select_account'});await sdk.signInWithPopup(auth,p);}
   catch{if(mounted.current)await signOutToReady('Google нэвтрэлт дууссангүй. Дахин оролдоно уу.');}
  }
- return <main className="login-shell"><section className="login-art"><div className="brand-mark"><Flower2 size={27}/></div><div className="art-copy"><span className="eyebrow">NAMUUN PSYCHOLOGIST</span><h1>Тайван орчин.<br/>Нэгдсэн удирдлага.</h1><p>Сэтгэл зүйн үйлчилгээний өдөр тутмын ажлыг илүү цэгцтэй удирдах орчин.</p></div><div className="art-bottom"><span>Care · Clarity · Balance</span><span>© Namuun</span></div><div className="art-orb orb-one"/><div className="art-orb orb-two"/></section>
+ return <main className="login-shell"><section className="login-art"><div className="brand-mark"><img src={brandMark} alt="Сайн сонсогч"/></div><div className="art-copy"><span className="eyebrow">САЙН СОНСОГЧ</span><h1>Тайван орчин.<br/>Нэгдсэн удирдлага.</h1><p>Сэтгэл зүйн үйлчилгээний өдөр тутмын ажлыг илүү цэгцтэй удирдах орчин.</p></div><div className="art-bottom"><span>Care · Clarity · Balance</span><span>© Сайн сонсогч</span></div><div className="art-orb orb-one"/><div className="art-orb orb-two"/></section>
  <section className="login-panel"><div className="login-card"><div className="login-icon"><ShieldCheck size={25}/></div><span className="eyebrow">SECURE ADMIN PORTAL</span><h2>Тавтай морилно уу</h2><p className="muted">Зөвхөн урьдчилан зөвшөөрөгдсөн Google бүртгэлээр нэвтэрнэ. Шинээр бүртгүүлэх боломжгүй.</p>
  {msg&&<div className="error-box" role="status">{msg}</div>}
  {state==='blocked'?<button type="button" className="primary-btn login-btn" onClick={()=>signOutToReady()}>Аюулгүй гарах</button>:<button className="primary-btn login-btn" disabled={state==='loading'||state==='checking'} onClick={login}>{state==='loading'?'Ачаалж байна…':state==='checking'?'Эрх шалгаж байна…':'Google-ээр нэвтрэх'} <ArrowUpRight size={17}/></button>}
- <div className="secure-note"><ShieldCheck size={15}/> Зөвхөн эрхтэй ажилтны баталгаажсан Google бүртгэл.</div><a href="https://namuun.site/" className="muted" style={{display:'block',marginTop:20}}>Үндсэн сайт руу буцах</a></div><span className="login-footer">Namuun Management System</span></section></main>;
+ <div className="secure-note"><ShieldCheck size={15}/> Зөвхөн эрхтэй ажилтны баталгаажсан Google бүртгэл.</div><a href="https://namuun.site/" className="muted" style={{display:'block',marginTop:20}}>Үндсэн сайт руу буцах</a></div><span className="login-footer">Сайн сонсогч · Удирдлагын систем</span></section></main>;
 }
 export function StaffAccess({client}){
  const [rows,setRows]=useState([]),[draft,setDraft]=useState({email:'',full_name:'',role:'psychologist'}),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');

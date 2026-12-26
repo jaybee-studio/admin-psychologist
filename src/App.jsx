@@ -1,3 +1,4 @@
+import brandMark from './assets/sonsogch-mark.png';
 import { useEffect, useMemo, useState } from "react";
 import { WorkspacePage } from "./Workspace.jsx";
 import { SecureLogin, StaffAccess } from "./Auth.jsx";
@@ -36,7 +37,7 @@ const titles = {
 };
 
 function Login({onLogin}) {
-  return <main className="login-shell"><section className="login-art"><div className="brand-mark"><Flower2 size={27}/></div><div className="art-copy"><span className="eyebrow">NAMUUN PSYCHOLOGIST</span><h1>Тайван орчин.<br/>Нэгдсэн удирдлага.</h1><p>Сэтгэл зүйн үйлчилгээний өдөр тутмын ажлын орчин.</p></div><div className="art-bottom"><span>Care · Clarity · Balance</span><span>© Namuun</span></div></section><section className="login-panel"><div className="login-card"><div className="login-icon"><ShieldCheck size={24}/></div><span className="eyebrow">ADMIN PORTAL · DEMO</span><h2>Тавтай морилно уу</h2><p>Зөвхөн зохиомол жишээ мэдээлэл.</p><button className="primary-btn login-btn" onClick={()=>onLogin({profile:{full_name:"Демо админ",role:"super_admin"}})}>Демо нэвтрэх <ArrowUpRight size={17}/></button><div className="secure-note">Бодит өгөгдөлтэй холбогдохгүй.</div></div></section></main>;
+  return <main className="login-shell"><section className="login-art"><div className="brand-mark"><img src={brandMark} alt="Сайн сонсогч"/></div><div className="art-copy"><span className="eyebrow">САЙН СОНСОГЧ</span><h1>Тайван орчин.<br/>Нэгдсэн удирдлага.</h1><p>Сэтгэл зүйн үйлчилгээний өдөр тутмын ажлын орчин.</p></div><div className="art-bottom"><span>Care · Clarity · Balance</span><span>© Сайн сонсогч</span></div></section><section className="login-panel"><div className="login-card"><div className="login-icon"><ShieldCheck size={24}/></div><span className="eyebrow">ADMIN PORTAL · DEMO</span><h2>Тавтай морилно уу</h2><p>Зөвхөн зохиомол жишээ мэдээлэл.</p><button className="primary-btn login-btn" onClick={()=>onLogin({profile:{full_name:"Демо админ",role:"super_admin"}})}>Демо нэвтрэх <ArrowUpRight size={17}/></button><div className="secure-note">Бодит өгөгдөлтэй холбогдохгүй.</div></div></section></main>;
 }
 // All demo records are fabricated and exist only in this browser's memory.
 const demoDate = (day, hour) => {
@@ -124,18 +125,18 @@ function Dashboard({ profile, onLogout, client: supabase }) {
 
   return <div className="app-shell">
     <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
-      <div className="side-brand"><div className="brand-mark small"><Flower2 size={21}/></div><div><strong>NAMUUN</strong><span>MANAGEMENT</span></div><button className="mobile-close" onClick={()=>setMobileOpen(false)}><X size={18}/></button></div>
+      <div className="side-brand"><div className="brand-mark small"><img src={brandMark} alt="Сайн сонсогч"/></div><div><strong>САЙН СОНСОГЧ</strong><span>MANAGEMENT</span></div><button className="mobile-close" onClick={()=>setMobileOpen(false)}><X size={18}/></button></div>
       <div className="workspace-label">WORKSPACE</div>
       <nav>{navigation.filter(item=>item.id==="access"?(!DEMO_MODE&&profile.role==="super_admin"):profile.role==="psychologist"? !["dashboard","settings","notifications","website_requests"].includes(item.id):true).map(item=>{const Icon=item.icon;return <button key={item.id} className={`nav-item ${page===item.id?"active":""}`} onClick={()=>{setPage(item.id);setMobileOpen(false);}}><Icon size={18}/><span>{item.label}</span>{item.id==="bookings"&&pendingCount>0&&<b className="nav-count">{pendingCount}</b>}</button>;})}</nav>
       <div className="sidebar-bottom"><div className="help-card"><CircleHelp size={18}/><strong>Тусламж хэрэгтэй юу?</strong><span>Системийн заавар</span></div><button className="nav-item logout" onClick={onLogout}><LogOut size={18}/>Гарах</button></div>
     </aside>
     <main className="main-area">
-      <header className="topbar"><button className="mobile-menu" onClick={()=>setMobileOpen(true)}><Menu size={21}/></button><div className="crumb">Namuun <span>/</span> {current[0]}</div><div className="top-actions"><button className="icon-btn" aria-label="Мэдэгдэл"><Bell size={18}/>{pendingCount>0&&<i/>}</button><div className="user-chip"><div className="avatar">N</div><div><strong>{profile.full_name || "Namuun"}</strong><span>{DEMO_MODE ? "ДЕМО · Жишээ өгөгдөл" : "Administrator"}</span></div><ChevronDown size={15}/></div></div></header>
+      <header className="topbar"><button className="mobile-menu" onClick={()=>setMobileOpen(true)}><Menu size={21}/></button><div className="crumb">Сайн сонсогч <span>/</span> {current[0]}</div><div className="top-actions"><button className="icon-btn" aria-label="Мэдэгдэл"><Bell size={18}/>{pendingCount>0&&<i/>}</button><div className="user-chip"><div className="avatar">N</div><div><strong>{profile.full_name || "Namuun"}</strong><span>{DEMO_MODE ? "ДЕМО · Жишээ өгөгдөл" : "Administrator"}</span></div><ChevronDown size={15}/></div></div></header>
       <div className="page-content">{dashError&&<div className="error-box" role="alert">{dashError}</div>}
         {DEMO_MODE && <div className="secure-note" role="status"><ShieldCheck size={15}/> ДЕМО: зөвхөн зохиомол жишээ мэдээлэл. Бодит бүртгэл хадгалахгүй.</div>}
         <div className="page-heading"><div><span className="eyebrow">OVERVIEW</span><h1>{current[0]}</h1><p>{current[1]}</p></div>{page==="bookings"&&profile.role!=="psychologist"&&<button className="primary-btn" onClick={()=>setPage("calendar")}><Plus size={17}/> Цаг төлөвлөх</button>}</div>
         {page==="dashboard" ? <>
-          <div className="welcome-banner"><div><span>ӨДРИЙН МЭНД</span><h2>Өнөөдрийн ажлаа эндээс удирдаарай.</h2><p>Захиалга, цагийн хуваарь болон багийн ачааллаа нэг дороос хянах боломжтой.</p></div><div className="welcome-art"><Flower2 size={76}/></div></div>
+          <div className="welcome-banner"><div><span>ӨДРИЙН МЭНД</span><h2>Өнөөдрийн ажлаа эндээс удирдаарай.</h2><p>Захиалга, цагийн хуваарь болон багийн ачааллаа нэг дороос хянах боломжтой.</p></div><div className="welcome-art"><img src={brandMark} alt="Сайн сонсогч"/></div></div>
           <div className="stat-grid">
             <Stat icon={CalendarDays} label="Өнөөдрийн захиалга" value={loading?"—":todayCount} note="Өнөөдөр товлогдсон" />
             <Stat icon={Clock3} label="Энэ долоо хоног" value={loading?"—":weekCount} note="Ирэх 7 хоногийн уулзалт" />
@@ -148,7 +149,7 @@ function Dashboard({ profile, onLogout, client: supabase }) {
             {filteredPending.length ? <div className="table-wrap"><table><thead><tr><th>ҮЙЛЧЛҮҮЛЭГЧ</th><th>ҮЙЛЧИЛГЭЭ</th><th>СЭТГЭЛ ЗҮЙЧ</th><th>ОГНОО</th><th>ҮЙЛДЭЛ</th></tr></thead><tbody>{filteredPending.map(b=><tr key={b.id}><td><strong>{b.clients?.full_name || "—"}</strong><span className="cell-sub">Шинэ хүсэлт</span></td><td>{b.services?.name || "—"}</td><td>{b.psychologists?.display_name || "Автоматаар хуваарилсан"}</td><td>{new Date(b.start_at).toLocaleString("mn-MN",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}</td><td><div className="row-actions"><button className="approve-btn" onClick={()=>updateBooking(b.id,"confirmed")}><Check size={14}/> Батлах</button><button className="reject-btn" onClick={()=>updateBooking(b.id,"cancelled")} aria-label="Цуцлах"><X size={15}/></button></div></td></tr>)}</tbody></table></div> : <div className="empty-state"><div><Check size={22}/></div><strong>{loading?"Мэдээлэл ачаалж байна...":"Одоогоор шинэ хүсэлт алга"}</strong><span>Шинэ захиалга ирэхэд энд харагдана.</span></div>}
           </section>
         </> : page==="access" ? <StaffAccess client={supabase}/> : <WorkspacePage page={page} title={current[0]} subtitle={current[1]} demo={DEMO_MODE} supabase={supabase} profile={profile} demoBookings={demoBookings} setDemoBookings={setDemoBookings} /> }
-        <footer className="app-footer"><span>© 2026 Namuun Management System</span><span>{DEMO_MODE ? "Туршилтын орчин" : "Нууцлалтай ажлын орчин"} <ShieldCheck size={13}/></span></footer>
+        <footer className="app-footer"><span>© 2026 Сайн сонсогч · Удирдлагын систем</span><span>{DEMO_MODE ? "Туршилтын орчин" : "Нууцлалтай ажлын орчин"} <ShieldCheck size={13}/></span></footer>
       </div>
     </main>
   </div>;
