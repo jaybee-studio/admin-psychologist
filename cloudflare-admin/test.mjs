@@ -31,7 +31,7 @@ const sq=new DatabaseSync(':memory:');sq.exec(SCHEMA);
 class Stmt{constructor(q,args=[]){this.q=q;this.args=args;} bind(...a){return new Stmt(this.q,a)} async first(){return sq.prepare(this.q).get(...this.args)||null} async all(){return {results:sq.prepare(this.q).all(...this.args)}} async run(){return {meta:sq.prepare(this.q).run(...this.args)}}}
 const DB={prepare:q=>new Stmt(q),batch:async stmts=>{sq.exec('BEGIN');try{const r=[];for(const s of stmts)r.push(await s.run());sq.exec('COMMIT');return r}catch(e){sq.exec('ROLLBACK');throw e}}};
 globalThis.fetch=fakeFetch;
-const env={DB,ADMIN_EMAIL:claims.email,FIREBASE_PROJECT_ID:project,MFA_MASTER_SECRET:'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',BOOKING_INTAKE_SECRET:'test-only-long-synthetic-secret-123456789'};
+const env={NAMUUN_LOGIN_METHOD:'totp',DB,ADMIN_EMAIL:claims.email,FIREBASE_PROJECT_ID:project,MFA_MASTER_SECRET:'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',BOOKING_INTAKE_SECRET:'test-only-long-synthetic-secret-123456789'};
 const outsider=token({...claims,email:'unknown@example.invalid',sub:'unknown-uid'});
 const practitioner=token({...claims,email:'psych@example.invalid',sub:'psych-uid'});
 const manager=token({...claims,email:'manager@example.invalid',sub:'manager-uid'});
@@ -123,3 +123,24 @@ console.log('D1-compatible app MFA API tests passed: RFC6238 vector, no secret p
 
 
 
+
+// Google-only mode: no TOTP enrollment or challenge, but the Firebase signature,
+// exact allowlist, UID, revocable session, expiry, role and origin checks remain.
+env.NAMUUN_LOGIN_METHOD='google';
+sessions.clear();
+assert.equal((await call('claim_staff_access',{},outsider)).status,403);
+assert.equal((await request('/api/query',{table:'clients'},null)).status,401);
+const gc=ok(await call('claim_staff_access'));assert.equal(gc.auth_method,'google');assert.equal(gc.session_required,true);
+assert.equal((await get('clients')).status,403);assert.equal((await call('mfa_begin')).status,410);
+async function googleLogin(t){const c=ok(await call('claim_staff_access',{},t));assert.equal(c.auth_method,'google');const g=ok(await call('google_session_start',{},t));assert.ok(g.session_token.startsWith('g1.'));sessions.set(t,g.session_token);assert.equal(ok(await call('claim_staff_access',{},t)).session_required,false);return g.session_token;}
+const gt=await googleLogin(ownerToken);assert.ok(Array.isArray(ok(await get('clients'))));
+sessions.set(ownerToken,gt.slice(0,-3)+(gt.endsWith('abc')?'xyz':'abc'));assert.equal((await get('clients')).status,403);sessions.set(ownerToken,gt);
+const mismatch=token({...claims,sub:'other-sub'});sessions.set(mismatch,gt);assert.equal((await get('clients',mismatch)).status,403);
+const reauth=token({...claims,auth_time:n-25});sessions.set(reauth,gt);assert.equal((await get('clients',reauth)).status,403);
+await googleLogin(manager);await googleLogin(practitioner);assert.equal(ok(await get('psychologists',practitioner)).length,1);
+assert.equal((await call('staff_access_manage',{p_action:'disable',p_email:'psych@example.invalid'},manager)).status,403);
+assert.equal((await get('website_requests',practitioner)).status,403);
+ok(await call('staff_access_manage',{p_action:'disable',p_email:'psych@example.invalid'}));assert.equal((await get('bookings',practitioner)).status,403);
+ok(await call('staff_access_manage',{p_action:'enable',p_email:'psych@example.invalid'}));assert.equal((await get('bookings',practitioner)).status,403);
+ok(await call('google_session_logout'));assert.equal((await get('clients')).status,403);
+console.log('Google-only verified login, UID/token binding, tamper denial, outsider denial, no OTP, revocable sessions, role isolation, staff disable/re-enable and logout passed');

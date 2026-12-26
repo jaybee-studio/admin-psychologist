@@ -141,6 +141,34 @@ async function verifiedMfaSession(db,a,token,keys){
  if(!await crypto.subtle.verify('HMAC',keys.sign,b64(sig),signedSessionText(row)))return null;
  return row;
 }
+// Google-only mode: the same server-side revocable session, issued automatically
+// after verified Google identity and staff allowlist validation. No factor secret
+// is requested or read. Distinct token prefix and MAC domain prevent cross-mode use.
+const GOOGLE_SESSION_MS=8*60*60*1000;
+const signedGoogleSessionText=r=>encBytes(['namuun-google-session-v1',r.session_hash,r.profile_id,r.firebase_uid,r.auth_time,r.issued_at_ms,r.expires_at_ms].join('|'));
+async function verifiedGoogleSession(db,a,token,keys){
+ if(typeof token!=='string'||!/^g1\.[\w-]{43}\.[\w-]{43}$/.test(token))return null;
+ const [,nonce,sig]=token.split('.'),hash=await shaHex(b64(nonce));
+ const row=await one(db,'SELECT * FROM mfa_sessions WHERE session_hash=? AND profile_id=? AND firebase_uid=? AND auth_time=? AND revoked_at_ms IS NULL AND expires_at_ms>?',hash,a.id,a.firebase_uid,a.firebase_auth_time,Date.now());
+ if(!row||!await crypto.subtle.verify('HMAC',keys.sign,b64(sig),signedGoogleSessionText(row)))return null;
+ return row;
+}
+async function startGoogleSession(db,a,keys){
+ const ts=Date.now(),expires=Math.min(ts+GOOGLE_SESSION_MS,(a.firebase_auth_time+43200)*1000);
+ if(expires<=ts)throw err('Sign in with Google again',401);
+ const raw=randomBytes(32),nonce=b64u(raw),session_hash=await shaHex(raw);raw.fill(0);
+ const row={session_hash,profile_id:a.id,firebase_uid:a.firebase_uid,auth_time:a.firebase_auth_time,issued_at_ms:ts,expires_at_ms:expires};
+ const mac=b64u(await crypto.subtle.sign('HMAC',keys.sign,signedGoogleSessionText(row)));
+ await actorBatch(db,a,[
+  p(db,'INSERT INTO mfa_sessions(session_hash,profile_id,firebase_uid,auth_time,issued_at_ms,expires_at_ms) VALUES(?,?,?,?,?,?)',row.session_hash,row.profile_id,row.firebase_uid,row.auth_time,row.issued_at_ms,row.expires_at_ms),
+  p(db,'UPDATE mfa_sessions SET revoked_at_ms=? WHERE profile_id=? AND session_hash<>? AND revoked_at_ms IS NULL',ts,a.id,session_hash),
+  audit(db,a,'google_session_started',a.id),
+  p(db,'DELETE FROM mfa_sessions WHERE profile_id=? AND expires_at_ms<?',a.id,ts-86400000)]);
+ return {session_token:'g1.'+nonce+'.'+mac,expires_at:new Date(expires).toISOString()};
+}
+function googleProfile(a,session){
+ return {id:a.id,full_name:a.full_name,role:a.role,is_active:!!a.is_active,auth_method:'google',mfa_required:!session,session_required:!session};
+}
 async function mfaProfile(db,a,session){
  const factor=await one(db,'SELECT state FROM mfa_factors WHERE profile_id=? AND firebase_uid=?',a.id,a.firebase_uid);
  return {id:a.id,full_name:a.full_name,role:a.role,is_active:!!a.is_active,mfa_required:!session,mfa_enrolled:factor?.state==='active',mfa_pending:factor?.state==='pending'};
@@ -505,16 +533,30 @@ export default {
     return json({data:await intake(env.DB,await body(request)),error:null});
    }
    const payload=await body(request),name=path==='/api/rpc'?payload.name:null;
-   const identityOnly=['claim_staff_access','mfa_begin','mfa_confirm','mfa_verify','mfa_logout'].includes(name);
+   // Owner explicitly selected Google-only login. The original TOTP mode remains
+   // available for a controlled rollback; it is not activated by any client input.
+   const googleOnly=env.NAMUUN_LOGIN_METHOD!=='totp';
+   const identityOnly=googleOnly?name==='claim_staff_access':['claim_staff_access','mfa_begin','mfa_confirm','mfa_verify','mfa_logout'].includes(name);
    const keys=await mfaKeys(env),a=await actor(request,env,identityOnly);
-   const session=await verifiedMfaSession(env.DB,a,request.headers.get('X-Namuun-MFA'),keys);
-   if(name==='claim_staff_access')return cors(json({data:await mfaProfile(env.DB,a,session),error:null}),origin);
-   if(name==='mfa_begin')return cors(json({data:await mfaBegin(env.DB,a,keys),error:null}),origin);
-   if(name==='mfa_confirm'||name==='mfa_verify')return cors(json({data:await mfaConfirmOrVerify(env.DB,a,keys,asObj(payload.args).p_code,name),error:null}),origin);
-   if(name==='mfa_logout')return cors(json({data:await mfaLogout(env.DB,a,session),error:null}),origin);
-   if(!session)throw err('MFA required',403);
+   const token=request.headers.get('X-Namuun-MFA');
+   const session=googleOnly?await verifiedGoogleSession(env.DB,a,token,keys):await verifiedMfaSession(env.DB,a,token,keys);
+   if(name==='claim_staff_access')return cors(json({data:googleOnly?googleProfile(a,session):await mfaProfile(env.DB,a,session),error:null}),origin);
+   if(googleOnly){
+    if(name==='google_session_start')return cors(json({data:await startGoogleSession(env.DB,a,keys),error:null}),origin);
+    if(name==='google_session_logout'){
+     if(!session)throw err('Staff session required',403);
+     await actorBatch(env.DB,a,[p(env.DB,'UPDATE mfa_sessions SET revoked_at_ms=? WHERE session_hash=? AND profile_id=? AND revoked_at_ms IS NULL',Date.now(),session.session_hash,a.id),audit(env.DB,a,'google_session_logout',a.id)]);
+     return cors(json({data:{revoked:true},error:null}),origin);
+    }
+    if(['mfa_begin','mfa_confirm','mfa_verify','mfa_logout'].includes(name))throw err('Authenticator login is disabled',410);
+   }else{
+    if(name==='mfa_begin')return cors(json({data:await mfaBegin(env.DB,a,keys),error:null}),origin);
+    if(name==='mfa_confirm'||name==='mfa_verify')return cors(json({data:await mfaConfirmOrVerify(env.DB,a,keys,asObj(payload.args).p_code,name),error:null}),origin);
+    if(name==='mfa_logout')return cors(json({data:await mfaLogout(env.DB,a,session),error:null}),origin);
+   }
+   if(!session)throw err('Staff session required',403);
    if(a.role==='psychologist')await actorBatch(env.DB,a,[p(env.DB,'UPDATE psychologists SET profile_id=? WHERE email=? COLLATE NOCASE AND profile_id IS NULL',a.id,a.email)]);
-   // Expiry maintenance runs only after a verified active staff MFA session.
+   // Expiry maintenance runs only after a verified active staff session.
    await p(env.DB,"UPDATE bookings SET status='expired',updated_by=NULL,updated_at=? WHERE status='pending' AND hold_expires_at<=?",now(),now()).run();
    const result=path==='/api/query'?await query(env.DB,a,payload):{data:await rpc(env.DB,a,payload),error:null};
    return cors(json(result),origin);
